@@ -310,13 +310,11 @@ void hle_svc_get_current_processor_number(HLE_Context *context, CPU_State *cpu_s
   regs->x[0] = context->scheduler ? scheduler_current_core(context->scheduler) : 0;
 }
 
-void hle_svc_close_handle(HLE_Context *context, CPU_State *cpu_state) {
-  CPU_Register_File *regs = regs_of(context, cpu_state);
+uint32_t svc_close_handle(HLE_Context *context, uint32_t handle) {
   Kernel_Object_Kind kind = KERNEL_OBJECT_NONE;
   uint32_t object = 0;
-  if (!handle_table_remove(&context->handles, (uint32_t)regs->x[0], &kind, &object)) {
-    regs->x[0] = HLE_RESULT_INVALID_HANDLE;
-    return;
+  if (!handle_table_remove(&context->handles, handle, &kind, &object)) {
+    return HLE_RESULT_INVALID_HANDLE;
   }
   switch (kind) {
   case KERNEL_OBJECT_SESSION: {
@@ -340,7 +338,12 @@ void hle_svc_close_handle(HLE_Context *context, CPU_State *cpu_state) {
     SWITCH_ASSERT_ALWAYS(false, "CloseHandle: a handle of no known kind");
     break;
   }
-  regs->x[0] = HLE_RESULT_SUCCESS;
+  return HLE_RESULT_SUCCESS;
+}
+
+void hle_svc_close_handle(HLE_Context *context, CPU_State *cpu_state) {
+  CPU_Register_File *regs = regs_of(context, cpu_state);
+  regs->x[0] = svc_close_handle(context, (uint32_t)regs->x[0]);
 }
 
 void hle_svc_get_thread_id(HLE_Context *context, CPU_State *cpu_state) {

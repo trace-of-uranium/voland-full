@@ -22,6 +22,7 @@
 #include "common/arena.h"
 #include "common/layout.h"
 #include "emulator.h"
+#include "hle/kernel/ipc.h"
 #include "hle/kernel/svc_memory.h"
 #include "hle/loader/exefs.h"
 #include "hle/loader/nca_parse.h"
@@ -29,6 +30,8 @@
 #include "hle/loader/nro.h"
 #include "hle/loader/nso.h"
 #include "hle/loader/romfs.h"
+#include "hle/services/sm/sm.h"
+#include "ipc_fixtures.h"
 #include "loader_fixtures.h"
 
 #include <string.h>
@@ -758,6 +761,183 @@ static void test_get_info_end_to_end(void) {
   fixture_buffer_free(&image);
 }
 
+
+/* IPC end to end (DESIGN.md §12, v3.52): libnx's way of reaching a
+ * service, from real A64 code. ConnectToNamedPort("sm:"), RegisterClient
+ * (with a pid), GetServiceHandle("test-ipc"), then a request whose A
+ * buffer the service copies into its B buffer, and CloseHandle on both.
+ * The requests are prebuilt in .rodata (libnx's bytes for the sm: ones,
+ * hipc.h's layout for the echo); `copy` moves 0x40 bytes of one into the
+ * TLS command buffer. The log in .data holds each SVC's W0, the echo's
+ * CMIF result and its one data word. Encodings from llvm-mc,
+ * cross-checked with Keystone. */
+#define IPC_TEMPLATE_BYTES 0x40u
+#define IPC_REGISTER_AT 0x00u
+#define IPC_GET_SERVICE_AT 0x40u
+#define IPC_ECHO_AT 0x80u
+#define IPC_PORT_NAME_AT 0xC0u
+#define IPC_SOURCE_AT 0x100u
+#define IPC_SOURCE_BYTES 0x20u
+#define IPC_LOG_BYTES 0x20u
+#define IPC_DEST_AT 0x40u /* in .bss, after the log */
+#define IPC_BSS_BYTES 0x100u
+enum {
+  IPC_LOG_CONNECT,
+  IPC_LOG_REGISTER,
+  IPC_LOG_GET_SERVICE,
+  IPC_LOG_ECHO,
+  IPC_LOG_ECHO_RESULT,
+  IPC_LOG_ECHO_WORD,
+  IPC_LOG_CLOSE_SERVICE,
+  IPC_LOG_CLOSE_SM,
+};
+static const NRO_Insn k_ipc_program[] = {
+    {0x000, 0x14000020u}, /* start: b main */
+    {0x080, 0x1000FC13u}, /* adr x19, log */
+    {0x084, 0x10007BF7u}, /* adr x23, templates */
+    {0x088, 0xD53BD074u}, /* mrs x20, tpidrro_el0 */
+    {0x08C, 0x910302E1u}, /* add x1, x23, #0xC0 */
+    {0x090, 0xD40003E1u}, /* svc #0x1f */
+    {0x094, 0xB9000260u}, /* str w0, [x19, #0] */
+    {0x098, 0x2A0103F5u}, /* mov w21, w1 */
+    {0x09C, 0xAA1703E0u}, /* mov x0, x23 */
+    {0x0A0, 0x9400001Bu}, /* bl copy */
+    {0x0A4, 0x2A1503E0u}, /* mov w0, w21 */
+    {0x0A8, 0xD4000421u}, /* svc #0x21 */
+    {0x0AC, 0xB9000660u}, /* str w0, [x19, #4] */
+    {0x0B0, 0x910102E0u}, /* add x0, x23, #0x40 */
+    {0x0B4, 0x94000016u}, /* bl copy */
+    {0x0B8, 0x2A1503E0u}, /* mov w0, w21 */
+    {0x0BC, 0xD4000421u}, /* svc #0x21 */
+    {0x0C0, 0xB9000A60u}, /* str w0, [x19, #8] */
+    {0x0C4, 0xB9400E96u}, /* ldr w22, [x20, #0xc] */
+    {0x0C8, 0x910202E0u}, /* add x0, x23, #0x80 */
+    {0x0CC, 0x94000010u}, /* bl copy */
+    {0x0D0, 0x2A1603E0u}, /* mov w0, w22 */
+    {0x0D4, 0xD4000421u}, /* svc #0x21 */
+    {0x0D8, 0xB9000E60u}, /* str w0, [x19, #0xc] */
+    {0x0DC, 0xB9401A80u}, /* ldr w0, [x20, #0x18] */
+    {0x0E0, 0xB9001260u}, /* str w0, [x19, #0x10] */
+    {0x0E4, 0xB9402280u}, /* ldr w0, [x20, #0x20] */
+    {0x0E8, 0xB9001660u}, /* str w0, [x19, #0x14] */
+    {0x0EC, 0x2A1603E0u}, /* mov w0, w22 */
+    {0x0F0, 0xD40002C1u}, /* svc #0x16 */
+    {0x0F4, 0xB9001A60u}, /* str w0, [x19, #0x18] */
+    {0x0F8, 0x2A1503E0u}, /* mov w0, w21 */
+    {0x0FC, 0xD40002C1u}, /* svc #0x16 */
+    {0x100, 0xB9001E60u}, /* str w0, [x19, #0x1c] */
+    {0x104, 0xD4000141u}, /* svc #0xa */
+    {0x108, 0x14000000u}, /* b . */
+    {0x10C, 0xAD400400u}, /* copy: ldp q0, q1, [x0] */
+    {0x110, 0xAD000680u}, /* stp q0, q1, [x20] */
+    {0x114, 0xAD410400u}, /* ldp q0, q1, [x0, #32] */
+    {0x118, 0xAD010680u}, /* stp q0, q1, [x20, #32] */
+    {0x11C, 0xD65F03C0u}, /* ret */
+};
+
+static HLE_Service_Result ipc_echo(Service_Object *self, const IPC_Request *req,
+                                   IPC_Response *res) {
+  (void)self;
+  if (req->a_count != 1 || req->b_count != 1 || req->a_buffers[0].size > IPC_SOURCE_BYTES ||
+      req->b_buffers[0].size < req->a_buffers[0].size) {
+    return HLE_RESULT_INVALID_SIZE;
+  }
+  uint8_t bytes[IPC_SOURCE_BYTES];
+  HLE_Service_Result r = ipc_buffer_read(req, &req->a_buffers[0], 0, bytes, req->a_buffers[0].size);
+  if (r == HLE_RESULT_SUCCESS) {
+    r = ipc_buffer_write(req, &req->b_buffers[0], 0, bytes, req->a_buffers[0].size);
+  }
+  const uint32_t copied = (uint32_t)req->a_buffers[0].size;
+  if (r == HLE_RESULT_SUCCESS) CHECK(ipc_response_add_data(res, &copied, sizeof(copied)));
+  return r;
+}
+static const Service_Command k_ipc_echo_commands[] = {{0, ipc_echo, "Echo"}};
+static const Service_Interface k_ipc_echo_interface = {
+    .name = "test-ipc", .commands = k_ipc_echo_commands, .command_count = 1};
+
+static void put_template(uint8_t *at, const Fixture_IPC_Message *message) {
+  uint8_t buf[FIXTURE_IPC_BUFFER_BYTES];
+  fixture_ipc_load(buf, message);
+  memcpy(at, buf, IPC_TEMPLATE_BYTES);
+}
+
+static void test_ipc_end_to_end(void) {
+  static uint8_t text[0x1000];
+  memset(text, 0, sizeof(text));
+  for (size_t i = 0; i < sizeof(k_ipc_program) / sizeof(k_ipc_program[0]); i++) {
+    put_word(text + k_ipc_program[i].offset, k_ipc_program[i].word);
+  }
+  /* The module loads at the start of the address space (no ASLR), so the
+   * echo's buffer addresses are known here. */
+  const uint64_t rodata_gva = ADDRESS_SPACE_39_START + NRO_RODATA_OFFSET;
+  const uint64_t log_gva = ADDRESS_SPACE_39_START + THREADS_DATA_OFFSET;
+  static uint8_t rodata[0x200];
+  memset(rodata, 0, sizeof(rodata));
+  put_template(rodata + IPC_REGISTER_AT, &k_fixture_register_client);
+  put_template(rodata + IPC_GET_SERVICE_AT, &k_fixture_get_service_fsp);
+  memcpy(rodata + IPC_GET_SERVICE_AT + FIXTURE_GET_SERVICE_DATA_OFFSET, "test-ipc", 8);
+  /* hipc.h: one A and one B descriptor, no special header; 8 data words
+   * (16 bytes of padding, the CMIF header). */
+  uint8_t *echo = rodata + IPC_ECHO_AT;
+  put_word(echo + 0x00, 0x01100004u); /* type 4, num_a 1, num_b 1 */
+  put_word(echo + 0x04, 8u);
+  put_word(echo + 0x08, IPC_SOURCE_BYTES); /* A: size, address 31:0, mode 0 */
+  put_word(echo + 0x0C, (uint32_t)(rodata_gva + IPC_SOURCE_AT));
+  put_word(echo + 0x10, (uint32_t)((rodata_gva + IPC_SOURCE_AT) >> 32) << 28);
+  put_word(echo + 0x14, 0x40u); /* B */
+  put_word(echo + 0x18, (uint32_t)(log_gva + IPC_DEST_AT));
+  put_word(echo + 0x1C, (uint32_t)((log_gva + IPC_DEST_AT) >> 32) << 28);
+  put_word(echo + 0x20, 0x49434653u); /* "SFCI", version 0, command 0, token 0 */
+  CHECK((rodata_gva + IPC_SOURCE_AT) >> 36 == 0 && (log_gva + IPC_DEST_AT) >> 36 == 0);
+  memcpy(rodata + IPC_PORT_NAME_AT, "sm:", 4);
+  for (uint32_t i = 0; i < IPC_SOURCE_BYTES; i++) rodata[IPC_SOURCE_AT + i] = (uint8_t)(0xA0u + i);
+  uint8_t data[IPC_LOG_BYTES];
+  memset(data, 0xFF, sizeof(data));
+  Fixture_NRO_Params p;
+  memset(&p, 0, sizeof(p));
+  p.text = (Fixture_NRO_Segment){text, sizeof(text), 0};
+  p.rodata = (Fixture_NRO_Segment){rodata, sizeof(rodata), NRO_RODATA_OFFSET};
+  p.data = (Fixture_NRO_Segment){data, sizeof(data), THREADS_DATA_OFFSET};
+  p.bss_size = IPC_BSS_BYTES;
+  Fixture_Buffer image;
+  fixture_build_nro(&p, &image);
+  const Byte_Source source = byte_source_from_memory(image.bytes, image.size);
+
+  Emulator emu;
+  CHECK_OK(emulator_create(&emu));
+  emu.deterministic_time = true;
+  CHECK_OK(emulator_load_program(&emu, &source, 0));
+  const uint8_t name[SM_SERVICE_NAME_BYTES] = {'t', 'e', 's', 't', '-', 'i', 'p', 'c'};
+  CHECK_OK(sm_register_service(&emu.sm, name, &k_ipc_echo_interface, NULL));
+  Scheduler_Slice slice;
+  uint32_t slices = 0;
+  do {
+    slice = emulator_run_slice(&emu, 4, 0);
+    slices++;
+  } while (slice.kind != SCHEDULER_SLICE_STOPPED && slices < 16);
+
+  if (strcmp(emu.cpu_backend->name, "interpreter") == 0) {
+    CHECK(slice.stop_reason == SCHEDULER_STOP_ALL_EXITED);
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_CONNECT) == HLE_RESULT_SUCCESS);
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_REGISTER) == HLE_RESULT_SUCCESS);
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_GET_SERVICE) == HLE_RESULT_SUCCESS);
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_ECHO) == HLE_RESULT_SUCCESS);
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_ECHO_RESULT) == HLE_RESULT_SUCCESS);
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_ECHO_WORD) == IPC_SOURCE_BYTES);
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_CLOSE_SERVICE) == HLE_RESULT_SUCCESS);
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_CLOSE_SM) == HLE_RESULT_SUCCESS);
+    uint8_t got[IPC_SOURCE_BYTES + 1];
+    CHECK_OK(vmm_read_block(emu.vmm, log_gva + IPC_DEST_AT, got, sizeof(got)));
+    CHECK(memcmp(got, rodata + IPC_SOURCE_AT, IPC_SOURCE_BYTES) == 0);
+    CHECK(got[IPC_SOURCE_BYTES] == 0); /* .bss past the copy untouched */
+    for (uint32_t i = 0; i < IPC_MAX_SESSIONS; i++) CHECK(!emu.hle.sessions.in_use[i]);
+  }
+  emulator_unload_program(&emu);
+  CHECK(emu.pages.used_bytes == 0);
+  emulator_destroy(&emu);
+  fixture_buffer_free(&image);
+}
+
 int main(void) {
   /* Build main.npdm, wrap it and two NSO stand-ins in a PFS0, put a RomFS
    * beside it, and wrap both sections in an NCA. */
@@ -967,6 +1147,7 @@ int main(void) {
   test_threads_end_to_end();
   test_sync_end_to_end();
   test_get_info_end_to_end();
+  test_ipc_end_to_end();
   printf("[loader_smoke] passed\n");
   return 0;
 }

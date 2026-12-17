@@ -330,6 +330,7 @@ Error process_bootstrap(const Process_Bootstrap_Params *params, Process *out) {
   out->main_thread_handle = PROCESS_MAIN_THREAD_HANDLE;
   out->npdm = *npdm;
   fill_entropy(out, params->aslr_seed);
+  out->process_id = PROCESS_ID_APPLICATION;
   log_info("process: '%s' bootstrapped, %u modules, entry 0x%010llx, stack 0x%010llx+0x%x, tls 0x%010llx",
            npdm->name, (unsigned)out->module_count, (unsigned long long)out->entry_point,
            (unsigned long long)out->main_thread_stack.base, (unsigned)npdm->main_thread_stack_size,
