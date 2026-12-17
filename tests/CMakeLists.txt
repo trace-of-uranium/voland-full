@@ -126,6 +126,11 @@ add_executable(event_test event_test.c)
 target_link_libraries(event_test PRIVATE switch_core)
 add_test(NAME event_test COMMAND event_test)
 
+# GetInfo (svc_info.h, v3.51).
+add_executable(svc_info_test svc_info_test.c)
+target_link_libraries(svc_info_test PRIVATE switch_core loader_fixtures)
+add_test(NAME svc_info_test COMMAND svc_info_test)
+
 #
 # core/hle/kernel/handle_table (§12): the per-process handle table.
 #

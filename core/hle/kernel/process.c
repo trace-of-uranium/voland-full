@@ -191,6 +191,28 @@ static void describe_module(const Module_Image *image, const char *name, uint64_
   module->data.size = module->image_size - offsets[NSO_SEGMENT_DATA]; /* through .bss */
 }
 
+/* SplitMix64 (Steele, Lea, Flood 2014): a fixed, public mixing
+ * function, enough for GetInfo RandomEntropy, which seeds guest PRNGs and
+ * stack canaries, not secrets. */
+#define SPLITMIX_GAMMA 0x9E3779B97F4A7C15ull
+#define SPLITMIX_MUL_1 0xBF58476D1CE4E5B9ull
+#define SPLITMIX_MUL_2 0x94D049BB133111EBull
+#define SPLITMIX_SHIFT_1 30
+#define SPLITMIX_SHIFT_2 27
+#define SPLITMIX_SHIFT_3 31
+
+static uint64_t splitmix64(uint64_t *state) {
+  uint64_t z = (*state += SPLITMIX_GAMMA);
+  z = (z ^ (z >> SPLITMIX_SHIFT_1)) * SPLITMIX_MUL_1;
+  z = (z ^ (z >> SPLITMIX_SHIFT_2)) * SPLITMIX_MUL_2;
+  return z ^ (z >> SPLITMIX_SHIFT_3);
+}
+
+static void fill_entropy(Process *process, uint64_t seed) {
+  uint64_t state = seed;
+  for (uint32_t i = 0; i < PROCESS_ENTROPY_WORDS; i++) process->entropy[i] = splitmix64(&state);
+}
+
 Error process_bootstrap(const Process_Bootstrap_Params *params, Process *out) {
   if (!params || !out || !params->npdm || !params->vmm || !params->pages || !params->scratch) {
     return ERR(RESULT_INVALID_ARGUMENT, "process_bootstrap: NULL argument");
@@ -307,6 +329,7 @@ Error process_bootstrap(const Process_Bootstrap_Params *params, Process *out) {
 
   out->main_thread_handle = PROCESS_MAIN_THREAD_HANDLE;
   out->npdm = *npdm;
+  fill_entropy(out, params->aslr_seed);
   log_info("process: '%s' bootstrapped, %u modules, entry 0x%010llx, stack 0x%010llx+0x%x, tls 0x%010llx",
            npdm->name, (unsigned)out->module_count, (unsigned long long)out->entry_point,
            (unsigned long long)out->main_thread_stack.base, (unsigned)npdm->main_thread_stack_size,

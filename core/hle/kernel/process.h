@@ -119,6 +119,10 @@ typedef struct Process_Module {
   uint8_t module_id[NSO_MODULE_ID_SIZE]; /* build id; §19 mod matching */
 } Process_Module;
 
+/* GetInfo RandomEntropy (svc_info.h, v3.51): four words per process,
+ * derived from the ASLR seed so a run can be repeated. */
+#define PROCESS_ENTROPY_WORDS 4u
+
 typedef struct Process {
   NPDM npdm; /* copy; the bootstrap's source of thread/AS parameters */
   Address_Space address_space;
@@ -144,6 +148,10 @@ typedef struct Process {
                                * always a PROCESS_HEAP_SIZE_GRANULE multiple */
   Memory_Borrow heap_borrows[PROCESS_MAX_HEAP_BORROWS]; /* active svcMapMemory aliases */
   uint32_t heap_borrow_count;
+
+  /* GetInfo RandomEntropy (svc_info.h): filled by the bootstrap from
+   * `aslr_seed`, so the same seed gives the same words. */
+  uint64_t entropy[PROCESS_ENTROPY_WORDS];
 } Process;
 
 typedef struct Process_Bootstrap_Params {
