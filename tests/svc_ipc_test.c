@@ -17,6 +17,7 @@
 #include "common/arena.h"
 #include "emulator.h"
 #include "hle/hle.h"
+#include "hle/kernel/event.h"
 #include "hle/kernel/scheduler.h"
 #include "hle/kernel/svc_ipc.h"
 #include "hle/kernel/thread.h"
@@ -42,6 +43,7 @@
 #define EXPECT_KERNEL_INVALID_ADDRESS 0xCC01u    /* (102 << 9) | 1 */
 #define EXPECT_KERNEL_OUT_OF_HANDLES 0xD201u     /* (105 << 9) | 1 */
 #define EXPECT_KERNEL_INVALID_HANDLE 0xE401u     /* (114 << 9) | 1 */
+#define EXPECT_KERNEL_INVALID_MEMORY 0xD401u     /* (106 << 9) | 1 */
 #define EXPECT_KERNEL_OUT_OF_RANGE 0xEE01u       /* (119 << 9) | 1 */
 #define EXPECT_KERNEL_NOT_FOUND 0xF201u          /* (121 << 9) | 1 */
 #define EXPECT_KERNEL_CONNECTION_CLOSED 0xF601u  /* (123 << 9) | 1 */
@@ -390,6 +392,487 @@ static void test_request_from_another_thread(Test_Env *env) {
   CHECK(memcmp(main_before, main_after, sizeof(main_after)) == 0);
 }
 
+
+/* --- A test-only service reached through sm: (IPC-1) ---
+ *
+ * Requests with buffers and handles are built here from libnx's hipc.h
+ * layout (hipcMakeRequest / cmifMakeRequest), written out field by field:
+ * nothing reuses ipc.c's reading of the format. */
+
+#define HIPC_TYPE_REQUEST 4u
+#define HIPC_NUM_X_SHIFT 16u
+#define HIPC_NUM_A_SHIFT 20u
+#define HIPC_NUM_B_SHIFT 24u
+#define HIPC_NUM_W_SHIFT 28u
+#define HIPC_RECV_MODE_SHIFT 10u
+#define HIPC_HAS_SPECIAL 0x80000000u
+#define HIPC_SPECIAL_COPY_SHIFT 1u
+#define HIPC_SPECIAL_MOVE_SHIFT 5u
+#define CMIF_IN_MAGIC 0x49434653u /* "SFCI" */
+#define TEST_MAX_BUFFERS 4u
+#define TEST_MAX_HANDLES 4u
+#define TEST_MAX_WORDS 4u
+
+typedef struct Test_Buffer {
+  uint64_t address;
+  uint64_t size;
+} Test_Buffer;
+
+typedef struct Test_Request {
+  uint32_t command;
+  bool send_pid;
+  uint64_t pid_slot; /* what the guest leaves in the pid slot */
+  uint32_t copies[TEST_MAX_HANDLES];
+  uint32_t copy_count;
+  uint32_t moves[TEST_MAX_HANDLES];
+  uint32_t move_count;
+  Test_Buffer x[TEST_MAX_BUFFERS], a[TEST_MAX_BUFFERS], b[TEST_MAX_BUFFERS], c[TEST_MAX_BUFFERS];
+  uint32_t x_count, a_count, b_count, c_count;
+  uint32_t words[TEST_MAX_WORDS];
+  uint32_t word_count;
+} Test_Request;
+
+static uint32_t put(uint8_t *buf, uint32_t at, uint32_t value) {
+  memcpy(buf + at, &value, sizeof(value));
+  return at + 4u;
+}
+
+static uint32_t put_buffer(uint8_t *buf, uint32_t at, Test_Buffer b) {
+  at = put(buf, at, (uint32_t)b.size);
+  at = put(buf, at, (uint32_t)b.address);
+  /* mode 0; address 57:36 at bit 2, size 35:32 at bit 24, address 35:32 at bit 28 */
+  return put(buf, at, (uint32_t)(((b.address >> 36) & 0x3FFFFFu) << 2) |
+                          (uint32_t)(((b.size >> 32) & 0xFu) << 24) |
+                          (uint32_t)(((b.address >> 32) & 0xFu) << 28));
+}
+
+static void build(uint8_t *buf, const Test_Request *r) {
+  memset(buf, 0, TLS_IPC_COMMAND_BUFFER_BYTES);
+  const bool special = r->send_pid || r->copy_count != 0 || r->move_count != 0;
+  uint32_t at = 8;
+  if (special) {
+    at = put(buf, at, (r->send_pid ? 1u : 0u) | (r->copy_count << HIPC_SPECIAL_COPY_SHIFT) |
+                          (r->move_count << HIPC_SPECIAL_MOVE_SHIFT));
+    if (r->send_pid) {
+      at = put(buf, at, (uint32_t)r->pid_slot);
+      at = put(buf, at, (uint32_t)(r->pid_slot >> 32));
+    }
+    for (uint32_t i = 0; i < r->copy_count; i++) at = put(buf, at, r->copies[i]);
+    for (uint32_t i = 0; i < r->move_count; i++) at = put(buf, at, r->moves[i]);
+  }
+  for (uint32_t i = 0; i < r->x_count; i++) {
+    /* index (i) 5:0, address 41:36 at 6, address 35:32 at 12, size at 16 */
+    at = put(buf, at, i | (uint32_t)(((r->x[i].address >> 36) & 0x3Fu) << 6) |
+                          (uint32_t)(((r->x[i].address >> 32) & 0xFu) << 12) |
+                          (uint32_t)(r->x[i].size << 16));
+    at = put(buf, at, (uint32_t)r->x[i].address);
+  }
+  for (uint32_t i = 0; i < r->a_count; i++) at = put_buffer(buf, at, r->a[i]);
+  for (uint32_t i = 0; i < r->b_count; i++) at = put_buffer(buf, at, r->b[i]);
+  const uint32_t data_words_at = at;
+  uint32_t data = (at + 15u) & ~15u;
+  data = put(buf, data, CMIF_IN_MAGIC);
+  data = put(buf, data, 0);
+  data = put(buf, data, r->command);
+  data = put(buf, data, 0);
+  for (uint32_t i = 0; i < r->word_count; i++) data = put(buf, data, r->words[i]);
+  /* libnx sizes the raw data as 16 bytes of padding + header + payload. */
+  const uint32_t num_data_words = (16u + 16u + r->word_count * 4u + 3u) / 4u;
+  uint32_t recv = data_words_at + num_data_words * 4u;
+  for (uint32_t i = 0; i < r->c_count; i++) {
+    recv = put(buf, recv, (uint32_t)r->c[i].address);
+    recv = put(buf, recv, (uint32_t)((r->c[i].address >> 32) & 0xFFFFu) |
+                              (uint32_t)(r->c[i].size << 16));
+  }
+  put(buf, 0, HIPC_TYPE_REQUEST | (r->x_count << HIPC_NUM_X_SHIFT) |
+                  (r->a_count << HIPC_NUM_A_SHIFT) | (r->b_count << HIPC_NUM_B_SHIFT));
+  put(buf, 4, num_data_words | ((r->c_count != 0 ? r->c_count + 2u : 0u) << HIPC_RECV_MODE_SHIFT) |
+                  (special ? HIPC_HAS_SPECIAL : 0u));
+}
+
+static uint32_t send_request(Test_Env *env, uint32_t handle, const Test_Request *r) {
+  uint8_t buf[TLS_IPC_COMMAND_BUFFER_BYTES];
+  build(buf, r);
+  return send_buffer(env, handle, buf);
+}
+
+static uint32_t payload_word(Test_Env *env, const Fixture_Libnx_Response *view, uint32_t index) {
+  uint8_t buf[TLS_IPC_COMMAND_BUFFER_BYTES];
+  read_tls(env, buf);
+  uint32_t word;
+  memcpy(&word, buf + view->payload_offset + index * 4u, sizeof(word));
+  return word;
+}
+
+enum {
+  TEST_CMD_ECHO = 0,       /* A[0] -> B[0]; out: bytes copied */
+  TEST_CMD_FILL_C = 1,     /* fills C[0] with 0xC5; X[0]'s first byte back */
+  TEST_CMD_OPEN_SUB = 2,   /* out: two sub-service objects */
+  TEST_CMD_GET_EVENT = 3,  /* out: copy of the held event's readable half */
+  TEST_CMD_TAKE = 4,       /* records the handles and pid it was given */
+  TEST_CMD_MIXED = 5,      /* out: two copies of the event's readable half, one object */
+};
+
+#define TEST_ECHO_MAX 0x100u
+#define TEST_FILL_BYTE 0xC5u
+
+typedef struct Test_Service_State {
+  uint32_t event_slot;
+  uint64_t pid;
+  bool had_pid;
+  uint32_t copies[TEST_MAX_HANDLES];
+  uint32_t copy_count;
+  uint32_t moves[TEST_MAX_HANDLES];
+  uint32_t move_count;
+  uint32_t sub_opened;
+} Test_Service_State;
+
+static Test_Service_State g_test_service;
+static const Service_Interface k_test_sub_interface = {
+    .name = "test-sub", .commands = NULL, .command_count = 0};
+
+static HLE_Service_Result test_echo(Service_Object *self, const IPC_Request *req,
+                                    IPC_Response *res) {
+  (void)self;
+  if (req->a_count != 1 || req->b_count != 1 || req->a_buffers[0].size > TEST_ECHO_MAX ||
+      req->b_buffers[0].size < req->a_buffers[0].size) {
+    return HLE_RESULT_INVALID_SIZE;
+  }
+  uint8_t bytes[TEST_ECHO_MAX];
+  const uint64_t size = req->a_buffers[0].size;
+  HLE_Service_Result r = ipc_buffer_read(req, &req->a_buffers[0], 0, bytes, size);
+  if (r != HLE_RESULT_SUCCESS) return r;
+  r = ipc_buffer_write(req, &req->b_buffers[0], 0, bytes, size);
+  if (r != HLE_RESULT_SUCCESS) return r;
+  const uint32_t copied = (uint32_t)size;
+  CHECK(ipc_response_add_data(res, &copied, sizeof(copied)));
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_Service_Result test_fill_c(Service_Object *self, const IPC_Request *req,
+                                      IPC_Response *res) {
+  (void)self;
+  if (req->c_count != 1 || req->x_count != 1 || req->c_buffers[0].size > TEST_ECHO_MAX) {
+    return HLE_RESULT_INVALID_SIZE;
+  }
+  uint8_t bytes[TEST_ECHO_MAX];
+  memset(bytes, TEST_FILL_BYTE, sizeof(bytes));
+  HLE_Service_Result r = ipc_buffer_write(req, &req->c_buffers[0], 0, bytes, req->c_buffers[0].size);
+  if (r != HLE_RESULT_SUCCESS) return r;
+  uint8_t first = 0;
+  r = ipc_buffer_read(req, &req->x_buffers[0], 0, &first, 1);
+  if (r != HLE_RESULT_SUCCESS) return r;
+  const uint32_t word = first;
+  CHECK(ipc_response_add_data(res, &word, sizeof(word)));
+  /* Reaching past the buffer is refused, whatever lies beyond it. */
+  CHECK(ipc_buffer_read(req, &req->x_buffers[0], req->x_buffers[0].size, &first, 1) ==
+        EXPECT_KERNEL_INVALID_MEMORY);
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_Service_Result test_open_sub(Service_Object *self, const IPC_Request *req,
+                                        IPC_Response *res) {
+  (void)self;
+  (void)req;
+  for (uint32_t i = 0; i < 2; i++) {
+    CHECK(ipc_response_add_move_object(
+        res, (Service_Object){.interface = &k_test_sub_interface, .instance = &g_test_service}));
+  }
+  g_test_service.sub_opened++;
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_Service_Result test_get_event(Service_Object *self, const IPC_Request *req,
+                                         IPC_Response *res) {
+  (void)self;
+  (void)req;
+  CHECK(ipc_response_add_copy_handle(res, KERNEL_OBJECT_READABLE_EVENT, g_test_service.event_slot));
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_Service_Result test_mixed(Service_Object *self, const IPC_Request *req,
+                                     IPC_Response *res) {
+  for (uint32_t i = 0; i < 2; i++) {
+    CHECK(ipc_response_add_copy_handle(res, KERNEL_OBJECT_READABLE_EVENT, g_test_service.event_slot));
+  }
+  return test_open_sub(self, req, res) == HLE_RESULT_SUCCESS && res->out_object_count == 2
+             ? HLE_RESULT_SUCCESS
+             : HLE_RESULT_INVALID_SIZE;
+}
+
+static HLE_Service_Result test_take(Service_Object *self, const IPC_Request *req,
+                                    IPC_Response *res) {
+  (void)self;
+  (void)res;
+  g_test_service.had_pid = req->has_pid;
+  g_test_service.pid = req->pid;
+  g_test_service.copy_count = req->copy_handle_count;
+  g_test_service.move_count = req->move_handle_count;
+  for (uint32_t i = 0; i < req->copy_handle_count && i < TEST_MAX_HANDLES; i++) {
+    g_test_service.copies[i] = req->copy_handles[i];
+  }
+  for (uint32_t i = 0; i < req->move_handle_count && i < TEST_MAX_HANDLES; i++) {
+    g_test_service.moves[i] = req->move_handles[i];
+  }
+  return HLE_RESULT_SUCCESS;
+}
+
+static const Service_Command k_test_commands[] = {
+    {TEST_CMD_ECHO, test_echo, "Echo"},
+    {TEST_CMD_FILL_C, test_fill_c, "FillC"},
+    {TEST_CMD_OPEN_SUB, test_open_sub, "OpenSub"},
+    {TEST_CMD_GET_EVENT, test_get_event, "GetEvent"},
+    {TEST_CMD_TAKE, test_take, "Take"},
+    {TEST_CMD_MIXED, test_mixed, "Mixed"},
+};
+static const Service_Interface k_test_interface = {
+    .name = "test-ipc", .commands = k_test_commands,
+    .command_count = sizeof(k_test_commands) / sizeof(k_test_commands[0])};
+
+/* Registers test-ipc (once per program) and opens a session to it. */
+static uint32_t open_test_service(Test_Env *env) {
+  const uint8_t name[SM_SERVICE_NAME_BYTES] = {'t', 'e', 's', 't', '-', 'i', 'p', 'c'};
+  bool registered = false;
+  for (uint32_t i = 0; i < env->emu.sm.registration_count; i++) {
+    registered |= memcmp(env->emu.sm.registrations[i].name, name, sizeof(name)) == 0;
+  }
+  if (!registered) CHECK_OK(sm_register_service(&env->emu.sm, name, &k_test_interface, NULL));
+  const uint32_t sm_handle = connect_sm(env);
+  uint8_t buf[TLS_IPC_COMMAND_BUFFER_BYTES];
+  fixture_ipc_load(buf, &k_fixture_get_service_fsp);
+  memcpy(buf + FIXTURE_GET_SERVICE_DATA_OFFSET, name, sizeof(name));
+  CHECK(send_buffer(env, sm_handle, buf) == HLE_RESULT_SUCCESS);
+  const Fixture_Libnx_Response view = read_response(env);
+  CHECK(view.result == HLE_RESULT_SUCCESS && view.num_move_handles == 1);
+  CHECK(close_handle(env, sm_handle) == HLE_RESULT_SUCCESS);
+  return view.move_handles[0];
+}
+
+/* Two guest pages under the stack scratch area: the first RW, the second
+ * reprotected by the tests that need it. */
+static uint64_t data_page(Test_Env *env) { return env->scratch_gva + PAGE; }
+
+static void test_buffers(Test_Env *env) {
+  const uint32_t service = open_test_service(env);
+  const uint64_t src = data_page(env);
+  const uint64_t dst = src + 0x800u;
+  uint8_t pattern[0x40];
+  for (uint32_t i = 0; i < sizeof(pattern); i++) pattern[i] = (uint8_t)(0x30u + i);
+  CHECK_OK(vmm_write_block(env->emu.vmm, src, pattern, sizeof(pattern)));
+  uint8_t zeros[0x80] = {0};
+  CHECK_OK(vmm_write_block(env->emu.vmm, dst, zeros, sizeof(zeros)));
+
+  /* A -> B through the service, with a data word back. */
+  Test_Request r = {.command = TEST_CMD_ECHO, .a_count = 1, .b_count = 1};
+  r.a[0] = (Test_Buffer){src, sizeof(pattern)};
+  r.b[0] = (Test_Buffer){dst, 0x80};
+  CHECK(send_request(env, service, &r) == HLE_RESULT_SUCCESS);
+  Fixture_Libnx_Response view = read_response(env);
+  CHECK(view.result == HLE_RESULT_SUCCESS);
+  CHECK(payload_word(env, &view, 0) == sizeof(pattern));
+  uint8_t got[0x80];
+  CHECK_OK(vmm_read_block(env->emu.vmm, dst, got, sizeof(got)));
+  CHECK(memcmp(got, pattern, sizeof(pattern)) == 0);
+  CHECK(got[sizeof(pattern)] == 0); /* nothing past what was copied */
+
+  /* C receive list and X pointer. */
+  uint8_t x_byte = 0x7Au;
+  CHECK_OK(vmm_write_block(env->emu.vmm, src, &x_byte, 1));
+  Test_Request f = {.command = TEST_CMD_FILL_C, .x_count = 1, .c_count = 1};
+  f.x[0] = (Test_Buffer){src, 0x10};
+  f.c[0] = (Test_Buffer){dst, 0x20};
+  CHECK(send_request(env, service, &f) == HLE_RESULT_SUCCESS);
+  view = read_response(env);
+  CHECK(view.result == HLE_RESULT_SUCCESS);
+  CHECK(payload_word(env, &view, 0) == 0x7Au);
+  CHECK_OK(vmm_read_block(env->emu.vmm, dst, got, sizeof(got)));
+  CHECK(got[0] == TEST_FILL_BYTE && got[0x1F] == TEST_FILL_BYTE && got[0x20] != TEST_FILL_BYTE);
+
+  /* The kernel refuses a request whose buffers the service could not
+   * use, before the service runs: unmapped A, read-only B, read-only C,
+   * and a buffer far past any mapping. Nothing is written. */
+  const uint64_t ro_page = src + PAGE;
+  CHECK_OK(vmm_reprotect(env->emu.vmm, ro_page, PAGE, VMM_PERM_R));
+  uint8_t tls_before[TLS_IPC_COMMAND_BUFFER_BYTES];
+  Test_Request bad = r;
+  bad.a[0] = (Test_Buffer){0x10ull, 0x10};
+  CHECK(send_request(env, service, &bad) == EXPECT_KERNEL_INVALID_MEMORY);
+  bad = r;
+  bad.b[0] = (Test_Buffer){ro_page, 0x80};
+  build(tls_before, &bad);
+  CHECK(send_request(env, service, &bad) == EXPECT_KERNEL_INVALID_MEMORY);
+  uint8_t tls_after[TLS_IPC_COMMAND_BUFFER_BYTES];
+  read_tls(env, tls_after);
+  CHECK(memcmp(tls_after, tls_before, sizeof(tls_after)) == 0); /* no response written */
+  bad = r;
+  bad.b[0] = (Test_Buffer){ro_page - 0x40u, 0x80}; /* last half on the read-only page */
+  CHECK(send_request(env, service, &bad) == EXPECT_KERNEL_INVALID_MEMORY);
+  Test_Request bad_c = f;
+  bad_c.c[0] = (Test_Buffer){ro_page, 0x20};
+  CHECK(send_request(env, service, &bad_c) == EXPECT_KERNEL_INVALID_MEMORY);
+  bad = r;
+  bad.a[0] = (Test_Buffer){0x3FFFFFFFFFFFF000ull, 0xFFFFFFFFFull};
+  CHECK(send_request(env, service, &bad) == EXPECT_KERNEL_INVALID_MEMORY);
+  /* A read-only A buffer is fine; so is an empty B anywhere. */
+  bad = r;
+  bad.a[0] = (Test_Buffer){ro_page, 0x10};
+  bad.b[0] = (Test_Buffer){dst, 0x10};
+  CHECK(send_request(env, service, &bad) == HLE_RESULT_SUCCESS);
+  CHECK(read_response(env).result == HLE_RESULT_SUCCESS);
+  bad.a[0] = (Test_Buffer){0, 0};
+  bad.b[0] = (Test_Buffer){0, 0};
+  CHECK(send_request(env, service, &bad) == HLE_RESULT_SUCCESS);
+  CHECK(read_response(env).result == HLE_RESULT_SUCCESS);
+  CHECK_OK(vmm_reprotect(env->emu.vmm, ro_page, PAGE, VMM_PERM_RW));
+
+  CHECK(close_handle(env, service) == HLE_RESULT_SUCCESS);
+}
+
+static void test_handles_and_pid(Test_Env *env) {
+  const uint32_t service = open_test_service(env);
+  const uint32_t sessions_before = sessions_in_use(&env->emu);
+
+  /* The pid is the kernel's: whatever the guest left in the slot. */
+  Test_Request t = {.command = TEST_CMD_TAKE, .send_pid = true, .pid_slot = 0xDEADBEEFCAFEull};
+  CHECK(send_request(env, service, &t) == HLE_RESULT_SUCCESS);
+  CHECK(g_test_service.had_pid && g_test_service.pid == 0x51u);
+  t.send_pid = false;
+  CHECK(send_request(env, service, &t) == HLE_RESULT_SUCCESS);
+  CHECK(!g_test_service.had_pid);
+
+  /* Copy handles: pseudo-handles and live handles reach the service and
+   * stay the guest's. Moved handles leave the guest's table. */
+  const uint32_t kept = connect_sm(env);
+  const uint32_t moved = connect_sm(env);
+  t = (Test_Request){.command = TEST_CMD_TAKE, .copy_count = 2, .move_count = 1};
+  t.copies[0] = HANDLE_PSEUDO_CURRENT_PROCESS;
+  t.copies[1] = kept;
+  t.moves[0] = moved;
+  CHECK(send_request(env, service, &t) == HLE_RESULT_SUCCESS);
+  CHECK(read_response(env).result == HLE_RESULT_SUCCESS);
+  CHECK(g_test_service.copy_count == 2 && g_test_service.copies[0] == HANDLE_PSEUDO_CURRENT_PROCESS);
+  CHECK(g_test_service.copies[1] == kept);
+  CHECK(g_test_service.move_count == 1 && g_test_service.moves[0] == moved);
+  CHECK(session_of(env, kept) != NULL);
+  CHECK(session_of(env, moved) == NULL);
+  CHECK(sessions_in_use(&env->emu) == sessions_before + 1u);
+  CHECK(close_handle(env, moved) == EXPECT_KERNEL_INVALID_HANDLE);
+
+  /* A stale handle, or a pseudo-handle moved, is refused before the
+   * service runs, and nothing is closed. */
+  g_test_service.copy_count = 99;
+  t = (Test_Request){.command = TEST_CMD_TAKE, .copy_count = 1, .move_count = 1};
+  t.copies[0] = moved; /* closed above */
+  t.moves[0] = kept;
+  CHECK(send_request(env, service, &t) == EXPECT_KERNEL_INVALID_HANDLE);
+  t.copies[0] = kept;
+  t.moves[0] = HANDLE_PSEUDO_CURRENT_THREAD;
+  CHECK(send_request(env, service, &t) == EXPECT_KERNEL_INVALID_HANDLE);
+  CHECK(g_test_service.copy_count == 99);
+  CHECK(session_of(env, kept) != NULL);
+  CHECK(close_handle(env, kept) == HLE_RESULT_SUCCESS);
+
+  /* Copy handle out: the service keeps its own reference. */
+  g_test_service.event_slot = event_pool_create(&env->emu.hle.events);
+  CHECK(g_test_service.event_slot != EVENT_NO_SLOT);
+  const Kernel_Event *event = event_pool_get(&env->emu.hle.events, g_test_service.event_slot);
+  t = (Test_Request){.command = TEST_CMD_GET_EVENT};
+  CHECK(send_request(env, service, &t) == HLE_RESULT_SUCCESS);
+  Fixture_Libnx_Response view = read_response(env);
+  CHECK(view.result == HLE_RESULT_SUCCESS && view.num_copy_handles == 1 && view.num_move_handles == 0);
+  const uint32_t readable = view.copy_handles[0];
+  uint32_t object = 0;
+  CHECK(handle_table_get(&env->emu.hle.handles, readable, KERNEL_OBJECT_READABLE_EVENT, NULL, &object));
+  CHECK(object == g_test_service.event_slot && event->readable_refs == 2);
+  CHECK(close_handle(env, readable) == HLE_RESULT_SUCCESS);
+  CHECK(event->readable_refs == 1 && event->writable_refs == 1);
+
+  /* Two moved objects in one response. */
+  t = (Test_Request){.command = TEST_CMD_OPEN_SUB};
+  CHECK(send_request(env, service, &t) == HLE_RESULT_SUCCESS);
+  view = read_response(env);
+  CHECK(view.num_move_handles == 2 && view.move_handles[0] != view.move_handles[1]);
+  for (uint32_t i = 0; i < 2; i++) {
+    const IPC_Session *sub = session_of(env, view.move_handles[i]);
+    CHECK(sub != NULL && sub->object.interface == &k_test_sub_interface);
+    CHECK(close_handle(env, view.move_handles[i]) == HLE_RESULT_SUCCESS);
+  }
+
+  /* Out of handles partway: every handle this response opened is closed
+   * again, copies and sessions alike, and the service's reference stays. */
+  uint32_t filler = 0;
+  uint32_t fillers[HANDLE_TABLE_CAPACITY];
+  uint32_t filled = 0;
+  while (error_is_ok(handle_table_add(&env->emu.hle.handles, KERNEL_OBJECT_THREAD, 0, &filler))) {
+    fillers[filled++] = filler;
+  }
+  CHECK(handle_table_remove(&env->emu.hle.handles, fillers[--filled], NULL, NULL));
+  const uint32_t sessions_now = sessions_in_use(&env->emu);
+  t = (Test_Request){.command = TEST_CMD_OPEN_SUB};
+  CHECK(send_request(env, service, &t) == EXPECT_KERNEL_OUT_OF_HANDLES);
+  CHECK(sessions_in_use(&env->emu) == sessions_now);
+  t = (Test_Request){.command = TEST_CMD_GET_EVENT};
+  CHECK(send_request(env, service, &t) == HLE_RESULT_SUCCESS); /* the one free handle */
+  view = read_response(env);
+  CHECK(event->readable_refs == 2);
+  CHECK(send_request(env, service, &t) == EXPECT_KERNEL_OUT_OF_HANDLES);
+  CHECK(event->readable_refs == 2);
+  CHECK(close_handle(env, view.copy_handles[0]) == HLE_RESULT_SUCCESS);
+  CHECK(event->readable_refs == 1);
+
+  /* Two copies and two objects: failing at the second copy (1 free),
+   * the first object (2 free) or the second object (3 free) leaves
+   * nothing behind; 4 free fits. */
+  for (uint32_t free_handles = 1; free_handles <= 4; free_handles++) {
+    /* One is free already: the copy just closed. */
+    if (free_handles > 1) CHECK(handle_table_remove(&env->emu.hle.handles, fillers[--filled], NULL, NULL));
+    const uint32_t sessions_then = sessions_in_use(&env->emu);
+    t = (Test_Request){.command = TEST_CMD_MIXED};
+    const uint32_t result = send_request(env, service, &t);
+    if (free_handles < 4) {
+      CHECK(result == EXPECT_KERNEL_OUT_OF_HANDLES);
+      CHECK(event->readable_refs == 1 && sessions_in_use(&env->emu) == sessions_then);
+      continue;
+    }
+    CHECK(result == HLE_RESULT_SUCCESS);
+    view = read_response(env);
+    CHECK(view.num_copy_handles == 2 && view.num_move_handles == 2 && event->readable_refs == 3);
+    for (uint32_t i = 0; i < 2; i++) {
+      CHECK(close_handle(env, view.copy_handles[i]) == HLE_RESULT_SUCCESS);
+      CHECK(close_handle(env, view.move_handles[i]) == HLE_RESULT_SUCCESS);
+    }
+    CHECK(event->readable_refs == 1 && sessions_in_use(&env->emu) == sessions_then);
+  }
+  for (uint32_t i = 0; i < filled; i++) {
+    CHECK(handle_table_remove(&env->emu.hle.handles, fillers[i], NULL, NULL));
+  }
+  CHECK(event_pool_release_half(&env->emu.hle.events, g_test_service.event_slot, true));
+  CHECK(event_pool_release_half(&env->emu.hle.events, g_test_service.event_slot, false));
+  CHECK(close_handle(env, service) == HLE_RESULT_SUCCESS);
+}
+
+/* The copy-out handle is rolled back too when the response cannot be
+ * written back. */
+static void test_write_back_fault_closes_copy_handle(Test_Env *env) {
+  const uint32_t service = open_test_service(env);
+  g_test_service.event_slot = event_pool_create(&env->emu.hle.events);
+  const Kernel_Event *event = event_pool_get(&env->emu.hle.events, g_test_service.event_slot);
+  uint8_t buf[TLS_IPC_COMMAND_BUFFER_BYTES];
+  const Test_Request t = {.command = TEST_CMD_GET_EVENT};
+  build(buf, &t);
+  CHECK_OK(vmm_write_block(env->emu.vmm, env->emu.process.main_thread_tls_gva, buf, sizeof(buf)));
+  const uint64_t tls_page = env->emu.process.main_thread_tls_gva & ~(uint64_t)(PAGE - 1u);
+  CHECK_OK(vmm_reprotect(env->emu.vmm, tls_page, PAGE, VMM_PERM_R));
+  env->regs->x[0] = service;
+  svc(env, SVC_SEND_SYNC_REQUEST);
+  CHECK(env->regs->x[0] == EXPECT_KERNEL_INVALID_ADDRESS);
+  CHECK(event->readable_refs == 1);
+  CHECK_OK(vmm_reprotect(env->emu.vmm, tls_page, PAGE, VMM_PERM_RW));
+  CHECK(event_pool_release_half(&env->emu.hle.events, g_test_service.event_slot, true));
+  CHECK(event_pool_release_half(&env->emu.hle.events, g_test_service.event_slot, false));
+  CHECK(close_handle(env, service) == HLE_RESULT_SUCCESS);
+}
+
 /* --- Program lifecycle --- */
 
 static void test_sessions_do_not_survive_unload(Test_Env *env, const Byte_Source *nca) {
@@ -418,6 +901,9 @@ int main(void) {
   test_out_object_without_free_slot(&env);
   test_write_back_fault_closes_new_session(&env);
   test_request_from_another_thread(&env);
+  test_buffers(&env);
+  test_handles_and_pid(&env);
+  test_write_back_fault_closes_copy_handle(&env);
   emulator_unload_program(&env.emu);
   load(&env, &nca);
   test_full_handle_table(&env);

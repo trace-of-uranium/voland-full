@@ -123,6 +123,11 @@ typedef struct Process_Module {
  * derived from the ASLR seed so a run can be repeated. */
 #define PROCESS_ENTROPY_WORDS 4u
 
+/* The kernel's id for the (only) application process: what svc_ipc.c
+ * stamps into a request's pid (v3.52). Horizon numbers application
+ * processes from 0x51 upward; the value is recalled, to be re-checked. */
+#define PROCESS_ID_APPLICATION ((uint64_t)0x51)
+
 typedef struct Process {
   NPDM npdm; /* copy; the bootstrap's source of thread/AS parameters */
   Address_Space address_space;
@@ -152,6 +157,10 @@ typedef struct Process {
   /* GetInfo RandomEntropy (svc_info.h): filled by the bootstrap from
    * `aslr_seed`, so the same seed gives the same words. */
   uint64_t entropy[PROCESS_ENTROPY_WORDS];
+
+  /* The kernel's process id (PROCESS_ID_APPLICATION), set by the
+   * bootstrap; 0 in a zeroed Process. */
+  uint64_t process_id;
 } Process;
 
 typedef struct Process_Bootstrap_Params {

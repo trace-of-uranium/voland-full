@@ -69,9 +69,9 @@ static void test_parse_libnx_register_client(void) {
   CHECK(req.type == IPC_MESSAGE_TYPE_REQUEST);
   CHECK(req.command_id == 0);
   CHECK(req.has_pid);
-  /* libnx never writes the pid slot: whatever the guest left there comes
-   * through, which is why ipc.h marks it untrusted. */
-  CHECK(req.guest_pid == ((uint64_t)FIXTURE_FILL_WORD << 32 | FIXTURE_FILL_WORD));
+  /* libnx never writes the pid slot: the parser passes on whatever the
+   * guest left there, and svc_ipc.c replaces it before dispatch. */
+  CHECK(req.pid == ((uint64_t)FIXTURE_FILL_WORD << 32 | FIXTURE_FILL_WORD));
   CHECK(req.data == buf + FIXTURE_REGISTER_CLIENT_DATA_OFFSET);
   CHECK(req.data_size == FIXTURE_REGISTER_CLIENT_DATA_END - FIXTURE_REGISTER_CLIENT_DATA_OFFSET);
 }
@@ -158,7 +158,7 @@ static void test_parse_with_pid(void) {
   CHECK_OK(ipc_request_parse(buf, BUF_BYTES, &req));
   CHECK(req.command_id == 3);
   CHECK(req.has_pid);
-  CHECK(req.guest_pid == 0xDEADBEEFull);
+  CHECK(req.pid == 0xDEADBEEFull);
   CHECK(req.data_size >= sizeof(payload));
   CHECK(memcmp(req.data, payload, sizeof(payload)) == 0);
 }
@@ -186,34 +186,110 @@ static void test_parse_rejects_unsupported_cmif_types(void) {
   }
 }
 
-static void test_parse_rejects_buffer_descriptors(void) {
-  const uint32_t shifts[] = {IPC_HIPC_NUM_X_SHIFT, IPC_HIPC_NUM_A_SHIFT, IPC_HIPC_NUM_B_SHIFT,
-                             IPC_HIPC_NUM_W_SHIFT};
+static void test_parse_libnx_all_descriptors(void) {
+  uint8_t buf[BUF_BYTES];
+  fixture_ipc_load(buf, &k_fixture_all_descriptors);
+  IPC_Request req;
+  CHECK_OK(ipc_request_parse(buf, BUF_BYTES, &req));
+  CHECK(req.type == IPC_MESSAGE_TYPE_REQUEST && req.command_id == 42);
+  CHECK(req.has_pid);
+  CHECK(req.copy_handle_count == 1 && req.copy_handles[0] == 0x18001u);
+  CHECK(req.move_handle_count == 1 && req.move_handles[0] == 0x28002u);
+  CHECK(req.x_count == 1);
+  CHECK(req.x_buffers[0].gva == 0x2A5DEADBEE0ull && req.x_buffers[0].size == 0xF123u);
+  CHECK(req.x_buffers[0].aux == 0x25);
+  CHECK(req.a_count == 1);
+  CHECK(req.a_buffers[0].gva == 0x3FFFFC0001000ull && req.a_buffers[0].size == 0x900000040ull);
+  CHECK(req.a_buffers[0].aux == 1);
+  CHECK(req.b_count == 1);
+  CHECK(req.b_buffers[0].gva == 0x712345000ull && req.b_buffers[0].size == 0x200u);
+  CHECK(req.b_buffers[0].aux == 3);
+  CHECK(req.w_count == 1);
+  CHECK(req.w_buffers[0].gva == 0x100003000ull && req.w_buffers[0].size == 0x10u);
+  CHECK(req.w_buffers[0].aux == 0);
+  CHECK(req.c_count == 1);
+  CHECK(req.c_buffers[0].gva == 0xBEEF00002000ull && req.c_buffers[0].size == 0x80u);
+  CHECK(req.data == buf + FIXTURE_ALL_DESCRIPTORS_DATA_OFFSET);
+  CHECK(req.data_size == FIXTURE_ALL_DESCRIPTORS_DATA_END - FIXTURE_ALL_DESCRIPTORS_DATA_OFFSET);
+  CHECK(memcmp(req.data, "\x44\x33\x22\x11\x88\x77\x66\x55", 8) == 0);
+  CHECK(req.vmm == NULL); /* the parser stays vmm-free */
+
+  /* The receive list follows the raw data: two more data words move it. */
+  uint32_t word1;
+  memcpy(&word1, buf + 4, 4);
+  write_u32_at(buf, 4, word1 + 2u);
+  write_u32_at(buf, 0x78, 0x00004000u);
+  write_u32_at(buf, 0x7C, 0x00100001u);
+  CHECK_OK(ipc_request_parse(buf, BUF_BYTES, &req));
+  CHECK(req.c_buffers[0].gva == 0x100004000ull && req.c_buffers[0].size == 0x10u);
+}
+
+/* recv_static_mode: 0 none, 2 one (libnx's auto), 2 + n n entries; 1 is
+ * rejected; a list that runs past the buffer is a memory fault. */
+static void test_parse_receive_list_modes(void) {
   uint8_t buf[BUF_BYTES];
   IPC_Request req;
-  for (uint32_t i = 0; i < sizeof(shifts) / sizeof(shifts[0]); i++) {
+  const uint32_t modes[] = {0, 2, 3, 4, 15};
+  const uint32_t entries[] = {0, 1, 1, 2, 13};
+  for (uint32_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
     build_request(buf, false, 0, 0, NULL, 0, 0);
-    /* The count alone must reject, before any descriptor is read. */
-    set_word0(buf, (uint32_t)IPC_MESSAGE_TYPE_REQUEST | (1u << shifts[i]));
-    CHECK_CODE(ipc_request_parse(buf, BUF_BYTES, &req), RESULT_NOT_IMPLEMENTED);
+    uint32_t word1;
+    memcpy(&word1, buf + 4, 4);
+    write_u32_at(buf, 4, word1 | (modes[i] << IPC_HIPC_RECV_STATIC_MODE_SHIFT));
+    CHECK_OK(ipc_request_parse(buf, BUF_BYTES, &req));
+    CHECK(req.c_count == entries[i]);
   }
-
   build_request(buf, false, 0, 0, NULL, 0, 0);
   uint32_t word1;
   memcpy(&word1, buf + 4, 4);
   write_u32_at(buf, 4, word1 | (1u << IPC_HIPC_RECV_STATIC_MODE_SHIFT));
   CHECK_CODE(ipc_request_parse(buf, BUF_BYTES, &req), RESULT_NOT_IMPLEMENTED);
+
+  /* A full data section leaves no room for even one entry. */
+  build_request(buf, false, 0, 0, NULL, 0, 0);
+  const uint32_t max_words = (BUF_BYTES - IPC_HIPC_HEADER_BYTES) / IPC_HIPC_DATA_WORD_BYTES;
+  write_u32_at(buf, 4, max_words | (3u << IPC_HIPC_RECV_STATIC_MODE_SHIFT));
+  CHECK_CODE(ipc_request_parse(buf, BUF_BYTES, &req), RESULT_MEMORY_FAULT);
+  write_u32_at(buf, 4, (max_words - 2u) | (3u << IPC_HIPC_RECV_STATIC_MODE_SHIFT));
+  CHECK_OK(ipc_request_parse(buf, BUF_BYTES, &req));
 }
 
-static void test_parse_rejects_request_handles(void) {
-  const uint32_t shifts[] = {IPC_HIPC_NUM_COPY_HANDLES_SHIFT, IPC_HIPC_NUM_MOVE_HANDLES_SHIFT};
+/* Fifteen of every descriptor kind cannot fit 0x100 bytes. */
+static void test_parse_rejects_descriptors_past_buffer(void) {
   uint8_t buf[BUF_BYTES];
   IPC_Request req;
-  for (uint32_t i = 0; i < sizeof(shifts) / sizeof(shifts[0]); i++) {
-    build_request(buf, true, 0, 0, NULL, 0, 0);
-    write_u32_at(buf, IPC_HIPC_HEADER_BYTES, IPC_HIPC_SEND_PID_BIT | (1u << shifts[i]));
-    CHECK_CODE(ipc_request_parse(buf, BUF_BYTES, &req), RESULT_NOT_IMPLEMENTED);
-  }
+  build_request(buf, false, 0, 0, NULL, 0, 0);
+  set_word0(buf, (uint32_t)IPC_MESSAGE_TYPE_REQUEST | (15u << IPC_HIPC_NUM_A_SHIFT) |
+                     (15u << IPC_HIPC_NUM_B_SHIFT));
+  CHECK_CODE(ipc_request_parse(buf, BUF_BYTES, &req), RESULT_MEMORY_FAULT);
+  /* Fifteen X descriptors fit (120 bytes); the data then starts at 128. */
+  build_request(buf, false, 0, 0, NULL, 0, 0);
+  set_word0(buf, (uint32_t)IPC_MESSAGE_TYPE_REQUEST | (15u << IPC_HIPC_NUM_X_SHIFT));
+  const uint32_t data_start = IPC_HIPC_HEADER_BYTES + 15u * 8u;
+  write_u32_at(buf, align16(data_start) + IPC_CMIF_MAGIC_OFFSET, IPC_CMIF_MAGIC_SFCI);
+  CHECK_OK(ipc_request_parse(buf, BUF_BYTES, &req));
+  CHECK(req.x_count == 15);
+}
+
+/* Copy then move handles, after the pid. */
+static void test_parse_request_handles(void) {
+  uint8_t buf[BUF_BYTES];
+  IPC_Request req;
+  memset(buf, FIXTURE_FILL_BYTE, sizeof(buf));
+  const uint32_t copies = 2, moves = 3;
+  write_u32_at(buf, 0, (uint32_t)IPC_MESSAGE_TYPE_REQUEST);
+  write_u32_at(buf, 8, (copies << IPC_HIPC_NUM_COPY_HANDLES_SHIFT) |
+                           (moves << IPC_HIPC_NUM_MOVE_HANDLES_SHIFT));
+  for (uint32_t i = 0; i < copies + moves; i++) write_u32_at(buf, 12 + 4 * i, 0x100u + i);
+  const uint32_t data_start = 12 + 4 * (copies + moves);
+  write_u32_at(buf, align16(data_start), IPC_CMIF_MAGIC_SFCI);
+  write_u32_at(buf, 4, ((IPC_CMIF_PADDING_BYTES + IPC_CMIF_HEADER_BYTES) / 4u) |
+                           IPC_HIPC_HAS_SPECIAL_HEADER_BIT);
+  CHECK_OK(ipc_request_parse(buf, BUF_BYTES, &req));
+  CHECK(!req.has_pid);
+  CHECK(req.copy_handle_count == copies && req.move_handle_count == moves);
+  CHECK(req.copy_handles[0] == 0x100u && req.copy_handles[1] == 0x101u);
+  CHECK(req.move_handles[0] == 0x102u && req.move_handles[2] == 0x104u);
 }
 
 static void test_parse_rejects_bad_magic(void) {
@@ -269,12 +345,32 @@ static void test_dispatch_known_and_unknown_command(void) {
 static void test_response_add_move_object_caps_at_max(void) {
   IPC_Response res;
   memset(&res, 0, sizeof(res));
-  CHECK(ipc_response_add_move_object(&res, (Service_Object){0}));
+  for (uint32_t i = 0; i < IPC_MAX_OUT_OBJECTS; i++) {
+    CHECK(ipc_response_add_move_object(&res, (Service_Object){0}));
+  }
   CHECK(res.out_object_count == IPC_MAX_OUT_OBJECTS);
-  /* IPC_MAX_OUT_OBJECTS is 1 (ipc.h) - a second add must fail, not grow
-   * past the array. */
+  /* One more must fail, not grow past the array. */
   CHECK(!ipc_response_add_move_object(&res, (Service_Object){0}));
   CHECK(res.out_object_count == IPC_MAX_OUT_OBJECTS);
+
+  for (uint32_t i = 0; i < IPC_MAX_OUT_COPY_HANDLES; i++) {
+    CHECK(ipc_response_add_copy_handle(&res, KERNEL_OBJECT_READABLE_EVENT, i));
+  }
+  CHECK(!ipc_response_add_copy_handle(&res, KERNEL_OBJECT_READABLE_EVENT, 0));
+  CHECK(res.copy_handle_count == IPC_MAX_OUT_COPY_HANDLES);
+  memset(&res, 0, sizeof(res));
+  /* Only readable events are delivered as copies so far. */
+  CHECK(!ipc_response_add_copy_handle(&res, KERNEL_OBJECT_WRITABLE_EVENT, 0));
+  CHECK(!ipc_response_add_copy_handle(&res, KERNEL_OBJECT_SESSION, 0));
+  CHECK(res.copy_handle_count == 0);
+
+  /* Data: up to IPC_MAX_OUT_DATA_BYTES, appended in order. */
+  const uint8_t bytes[IPC_MAX_OUT_DATA_BYTES] = {1, 2, 3};
+  CHECK(ipc_response_add_data(&res, bytes, 3));
+  CHECK(!ipc_response_add_data(&res, bytes, IPC_MAX_OUT_DATA_BYTES - 2));
+  CHECK(res.data_size == 3);
+  CHECK(ipc_response_add_data(&res, bytes, IPC_MAX_OUT_DATA_BYTES - 3));
+  CHECK(res.data_size == IPC_MAX_OUT_DATA_BYTES && res.data[3] == 1);
 }
 
 /* --- ipc_response_write, read back the way libnx reads it --- */
@@ -286,7 +382,7 @@ static void test_response_write_no_handles(void) {
   memset(&res, 0, sizeof(res));
   res.result = 0x0E15u; /* any non-success value: sm NotRegistered */
 
-  CHECK_OK(ipc_response_write(buf, BUF_BYTES, &res, NULL, 0));
+  CHECK_OK(ipc_response_write(buf, BUF_BYTES, &res, NULL, 0, NULL, 0));
 
   Fixture_Libnx_Response view;
   CHECK(fixture_libnx_read_response(buf, &view));
@@ -308,7 +404,7 @@ static void test_response_write_one_handle(void) {
   res.out_object_count = 1;
   const uint32_t handle = 7;
 
-  CHECK_OK(ipc_response_write(buf, BUF_BYTES, &res, &handle, 1));
+  CHECK_OK(ipc_response_write(buf, BUF_BYTES, &res, NULL, 0, &handle, 1));
 
   Fixture_Libnx_Response view;
   CHECK(fixture_libnx_read_response(buf, &view));
@@ -328,7 +424,58 @@ static void test_response_write_rejects_handle_count_mismatch(void) {
   memset(&res, 0, sizeof(res));
   res.out_object_count = 1;
   const uint32_t handle = 1;
-  CHECK_CODE(ipc_response_write(buf, BUF_BYTES, &res, &handle, 0), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(ipc_response_write(buf, BUF_BYTES, &res, NULL, 0, &handle, 0), RESULT_INVALID_ARGUMENT);
+  res.out_object_count = 0;
+  res.copy_handle_count = 1;
+  CHECK_CODE(ipc_response_write(buf, BUF_BYTES, &res, NULL, 0, NULL, 0), RESULT_INVALID_ARGUMENT);
+  res.copy_handle_count = 0;
+  res.data_size = IPC_MAX_OUT_DATA_BYTES + 1u;
+  CHECK_CODE(ipc_response_write(buf, BUF_BYTES, &res, NULL, 0, NULL, 0), RESULT_INVALID_ARGUMENT);
+}
+
+/* Copy handles, then moved ones, then the SFCO header and the data, read
+ * back the way libnx reads them. Every out handle in use, with a full
+ * data area, still fits. */
+static void test_response_write_handles_and_data(void) {
+  uint8_t buf[BUF_BYTES];
+  memset(buf, FIXTURE_FILL_BYTE, sizeof(buf));
+  IPC_Response res;
+  memset(&res, 0, sizeof(res));
+  res.result = HLE_RESULT_SUCCESS;
+  res.copy_handle_count = 2;
+  res.out_object_count = 1;
+  const uint32_t copies[2] = {0x8011u, 0x8012u};
+  const uint32_t moved = 0x8013u;
+  const uint8_t payload[6] = {9, 8, 7, 6, 5, 4};
+  CHECK(ipc_response_add_data(&res, payload, sizeof(payload)));
+  CHECK_OK(ipc_response_write(buf, BUF_BYTES, &res, copies, 2, &moved, 1));
+  Fixture_Libnx_Response view;
+  CHECK(fixture_libnx_read_response(buf, &view));
+  CHECK(view.num_copy_handles == 2 && view.copy_handles[0] == copies[0] &&
+        view.copy_handles[1] == copies[1]);
+  CHECK(view.num_move_handles == 1 && view.move_handles[0] == moved);
+  CHECK(view.data_words_offset == 0x18u && view.cmif_offset == 0x20u);
+  CHECK(memcmp(buf + view.payload_offset, payload, sizeof(payload)) == 0);
+  /* The declared section covers the payload. */
+  CHECK(view.data_words_offset + view.num_data_words * 4u >= view.payload_offset + sizeof(payload));
+
+  memset(&res, 0, sizeof(res));
+  res.copy_handle_count = IPC_MAX_OUT_COPY_HANDLES;
+  res.out_object_count = IPC_MAX_OUT_OBJECTS;
+  res.data_size = IPC_MAX_OUT_DATA_BYTES;
+  memset(res.data, 0x5C, sizeof(res.data));
+  uint32_t many[IPC_MAX_OUT_COPY_HANDLES + IPC_MAX_OUT_OBJECTS];
+  for (uint32_t i = 0; i < sizeof(many) / sizeof(many[0]); i++) many[i] = 0x9000u + i;
+  CHECK_OK(ipc_response_write(buf, BUF_BYTES, &res, many, IPC_MAX_OUT_COPY_HANDLES,
+                              many + IPC_MAX_OUT_COPY_HANDLES, IPC_MAX_OUT_OBJECTS));
+  CHECK(fixture_libnx_read_response(buf, &view));
+  CHECK(view.num_copy_handles == IPC_MAX_OUT_COPY_HANDLES);
+  CHECK(view.move_handles[IPC_MAX_OUT_OBJECTS - 1] == many[sizeof(many) / sizeof(many[0]) - 1]);
+  CHECK(buf[view.payload_offset + IPC_MAX_OUT_DATA_BYTES - 1] == 0x5C);
+  /* libnx's sizing: padding reserve, header, output - and it fits. */
+  CHECK(view.num_data_words * 4u == IPC_CMIF_PADDING_BYTES + IPC_CMIF_HEADER_BYTES + IPC_MAX_OUT_DATA_BYTES);
+  CHECK(view.data_words_offset + view.num_data_words * 4u >= view.payload_offset + IPC_MAX_OUT_DATA_BYTES);
+  CHECK(view.data_words_offset + view.num_data_words * 4u <= BUF_BYTES);
 }
 
 /* --- session table --- */
@@ -383,14 +530,17 @@ int main(void) {
   test_parse_with_pid();
   test_parse_rejects_bad_buffer_size();
   test_parse_rejects_unsupported_cmif_types();
-  test_parse_rejects_buffer_descriptors();
-  test_parse_rejects_request_handles();
+  test_parse_libnx_all_descriptors();
+  test_parse_receive_list_modes();
+  test_parse_rejects_descriptors_past_buffer();
+  test_parse_request_handles();
   test_parse_rejects_bad_magic();
   test_dispatch_known_and_unknown_command();
   test_response_add_move_object_caps_at_max();
   test_response_write_no_handles();
   test_response_write_one_handle();
   test_response_write_rejects_handle_count_mismatch();
+  test_response_write_handles_and_data();
   test_session_table_alloc_at_free();
   test_session_table_exhaustion();
   printf("[" CHECK_NAME "] all checks passed\n");

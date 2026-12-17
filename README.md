@@ -4,7 +4,7 @@ A Nintendo Switch emulator targeting the web as a primary platform, with native 
 
 Play Switch games in your browser. No installation. No setup beyond providing your own keys and games.
 
-> **Status:** Coding basic IPC routing, completed: interpreter (FP1/2/3, SIMD-1/2/3/4, Crypto), NRO loader, guest scheduler (Sched-1/2), threading + sync HLE (Thread-1/2), GetInfo
+> **Status:** Coding IPC-2, completed: interpreter (FP1/2/3, SIMD-1/2/3/4, Crypto), NRO loader, guest scheduler (Sched-1/2), threading + sync HLE (Thread-1/2), GetInfo, IPC-1
 ---
 
 ## Why web-first

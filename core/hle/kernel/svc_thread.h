@@ -90,6 +90,11 @@ void hle_svc_get_thread_core_mask(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_set_thread_core_mask(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_get_current_processor_number(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_close_handle(HLE_Context *context, CPU_State *cpu_state);
+
+/* CloseHandle's work without the registers: drops `handle` and releases
+ * what it named. HLE_RESULT_SUCCESS or InvalidHandle. svc_ipc.c uses it
+ * for handles a request moves away from the guest (v3.52). */
+uint32_t svc_close_handle(HLE_Context *context, uint32_t handle);
 void hle_svc_get_thread_id(HLE_Context *context, CPU_State *cpu_state);
 
 #endif /* SWITCH_HLE_KERNEL_SVC_THREAD_H */

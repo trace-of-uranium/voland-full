@@ -7,6 +7,7 @@
 #include "common/assert.h"
 #include "common/log.h"
 #include "hle/kernel/scheduler.h"
+#include "hle/kernel/svc_thread.h"
 
 #include <string.h>
 
@@ -40,12 +41,65 @@ static uint32_t open_session(HLE_Context *context, Service_Object object, uint32
  * response whose handles never reach the guest. */
 static void close_handles(HLE_Context *context, const uint32_t *handles, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
-    uint32_t slot = 0;
-    const bool removed = handle_table_remove(&context->handles, handles[i], NULL, &slot);
-    SWITCH_ASSERT_ALWAYS(removed, "svc_ipc: rolling back a handle that was never opened");
-    const bool freed = ipc_session_free(&context->sessions, slot);
-    SWITCH_ASSERT_ALWAYS(freed, "svc_ipc: rolling back a session that was never opened");
+    const uint32_t closed = svc_close_handle(context, handles[i]);
+    SWITCH_ASSERT_ALWAYS(closed == HLE_RESULT_SUCCESS, "svc_ipc: rolling back a handle that was never opened");
   }
+}
+
+/* Gives the guest a handle to a copy-handle object (ipc.h: readable events
+ * only). Returns the guest-visible Result. */
+static uint32_t open_copy_handle(HLE_Context *context, IPC_Out_Handle out, uint32_t *out_handle) {
+  SWITCH_ASSERT_ALWAYS(out.kind == KERNEL_OBJECT_READABLE_EVENT,
+                       "svc_ipc: a copy handle of a kind ipc_response_add_copy_handle refuses");
+  const bool shared = event_pool_ref_half(&context->events, out.object, true);
+  SWITCH_ASSERT_ALWAYS(shared, "svc_ipc: a service handed out a readable half it holds no reference to");
+  if (!error_is_ok(handle_table_add(&context->handles, out.kind, out.object, out_handle))) {
+    const bool released = event_pool_release_half(&context->events, out.object, true);
+    SWITCH_ASSERT_ALWAYS(released, "svc_ipc: releasing a reference just taken");
+    return HLE_RESULT_OUT_OF_HANDLES;
+  }
+  return HLE_RESULT_SUCCESS;
+}
+
+/* True if every page of [gva, gva + size) is mapped with `perms`. An empty
+ * buffer is always accessible (libnx's "no buffer"). */
+static bool accessible(const VMM_Context *vmm, uint64_t gva, uint64_t size, uint32_t perms) {
+  if (size == 0) return true;
+  if (gva + size < gva) return false;
+  uint64_t at = gva;
+  const uint64_t end = gva + size;
+  while (at < end) {
+    VMM_Region_Info info;
+    if (!error_is_ok(vmm_query(vmm, at, &info)) || !info.is_mapped ||
+        (info.perms & perms) != perms || info.base_gva + info.size <= at) {
+      return false;
+    }
+    at = info.base_gva + info.size;
+  }
+  return true;
+}
+
+static bool buffers_accessible(const VMM_Context *vmm, const IPC_Buffer *buffers, uint32_t count,
+                               uint32_t perms) {
+  for (uint32_t i = 0; i < count; i++) {
+    if (!accessible(vmm, buffers[i].gva, buffers[i].size, perms)) return false;
+  }
+  return true;
+}
+
+/* Copy handles may be pseudo-handles; moved handles must be real ones. */
+static bool handles_valid(const HLE_Context *context, const IPC_Request *req) {
+  for (uint32_t i = 0; i < req->copy_handle_count; i++) {
+    const uint32_t h = req->copy_handles[i];
+    if (h == HANDLE_PSEUDO_CURRENT_THREAD || h == HANDLE_PSEUDO_CURRENT_PROCESS) continue;
+    if (!handle_table_get(&context->handles, h, KERNEL_OBJECT_NONE, NULL, NULL)) return false;
+  }
+  for (uint32_t i = 0; i < req->move_handle_count; i++) {
+    if (!handle_table_get(&context->handles, req->move_handles[i], KERNEL_OBJECT_NONE, NULL, NULL)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /* The calling thread's TLS block: the command buffer's home (svc_ipc.h). */
@@ -135,6 +189,31 @@ void hle_svc_send_sync_request(HLE_Context *context, CPU_State *cpu_state) {
     return;
   }
 
+  /* What the kernel checks before delivering a request: every handle
+   * names a live object, and every buffer is mapped the way the service
+   * will use it (A and X read, B and C written, W both). */
+  if (!handles_valid(context, &request)) {
+    regs->x[0] = HLE_RESULT_INVALID_HANDLE;
+    return;
+  }
+  if (!buffers_accessible(context->vmm, request.x_buffers, request.x_count, VMM_PERM_R) ||
+      !buffers_accessible(context->vmm, request.a_buffers, request.a_count, VMM_PERM_R) ||
+      !buffers_accessible(context->vmm, request.b_buffers, request.b_count, VMM_PERM_W) ||
+      !buffers_accessible(context->vmm, request.w_buffers, request.w_count, VMM_PERM_RW) ||
+      !buffers_accessible(context->vmm, request.c_buffers, request.c_count, VMM_PERM_W)) {
+    regs->x[0] = HLE_RESULT_INVALID_MEMORY_STATE;
+    return;
+  }
+  /* The pid is the kernel's, never the guest's (ipc.h). */
+  if (request.has_pid) request.pid = context->process->process_id;
+  request.vmm = context->vmm;
+
+  /* Delivered: handles the request moves leave the guest's table. */
+  for (uint32_t i = 0; i < request.move_handle_count; i++) {
+    const uint32_t closed = svc_close_handle(context, request.move_handles[i]);
+    SWITCH_ASSERT_ALWAYS(closed == HLE_RESULT_SUCCESS, "svc_ipc: a moved handle checked just above");
+  }
+
   if (request.type == IPC_MESSAGE_TYPE_CLOSE) {
     /* libnx's serviceClose: Close, then svcCloseHandle. The server end
      * goes away and nothing is written back; libnx discards this SVC's
@@ -152,22 +231,33 @@ void hle_svc_send_sync_request(HLE_Context *context, CPU_State *cpu_state) {
              session_name(session));
   }
 
-  /* Open a real session per out object the handler produced, in order -
-   * ipc_response_write only serialises, it never allocates (ipc.h). Any
-   * failure from here on rolls back every session this response opened:
-   * a handle the guest never receives must not hold a slot. */
+  /* Give the guest a handle per copy handle and per moved object, in
+   * order - ipc_response_write only serialises (ipc.h). Any failure from
+   * here on rolls back every handle this response opened: a handle the
+   * guest never receives must not hold an object. */
+  uint32_t copy_handles[IPC_MAX_OUT_COPY_HANDLES];
   uint32_t out_handles[IPC_MAX_OUT_OBJECTS];
+  for (uint32_t i = 0; i < response.copy_handle_count; i++) {
+    const uint32_t result = open_copy_handle(context, response.copy_handles[i], &copy_handles[i]);
+    if (result != HLE_RESULT_SUCCESS) {
+      close_handles(context, copy_handles, i);
+      regs->x[0] = result;
+      return;
+    }
+  }
   for (uint32_t i = 0; i < response.out_object_count; i++) {
     const uint32_t result = open_session(context, response.out_objects[i], &out_handles[i]);
     if (result != HLE_RESULT_SUCCESS) {
       close_handles(context, out_handles, i);
+      close_handles(context, copy_handles, response.copy_handle_count);
       regs->x[0] = result;
       return;
     }
   }
 
-  const Error write_err = ipc_response_write(command_buffer, sizeof(command_buffer), &response,
-                                             out_handles, response.out_object_count);
+  const Error write_err =
+      ipc_response_write(command_buffer, sizeof(command_buffer), &response, copy_handles,
+                         response.copy_handle_count, out_handles, response.out_object_count);
   SWITCH_ASSERT_ALWAYS(error_is_ok(write_err),
                        "hle_svc_send_sync_request: ipc_response_write failed on a response this "
                        "function built itself");
@@ -176,6 +266,7 @@ void hle_svc_send_sync_request(HLE_Context *context, CPU_State *cpu_state) {
       vmm_write_block(context->vmm, tls_gva, command_buffer, sizeof(command_buffer));
   if (!error_is_ok(write_back_err)) {
     close_handles(context, out_handles, response.out_object_count);
+    close_handles(context, copy_handles, response.copy_handle_count);
     regs->x[0] = HLE_RESULT_INVALID_POINTER;
     return;
   }
