@@ -51,16 +51,20 @@
  *     RegisterService, which Voland does not implement (sm.h). Nintendo's
  *     own SDK reaches sm: over TIPC on firmware 12+, so retail titles
  *     need TIPC before Phase 4's first boot; see DESIGN.md §12.
- *   - X/A/B/W buffer descriptors and C receive lists: rejected (count must
- *     be 0). sm:'s Phase 1 commands carry their 8-byte ServiceName in the
- *     raw data, not a buffer. The first service that needs a buffer
- *     descriptor is what pulls support for them in.
- *   - Handle descriptors in the REQUEST direction (the guest handing
- *     Voland a handle): rejected (copy/move handle counts must be 0).
- *     The send-pid bit IS parsed: RegisterClient sets it.
- *   - Handle descriptors in the RESPONSE direction: move objects only
- *     (IPC_Response::out_objects), capped at IPC_MAX_OUT_OBJECTS. Copy
- *     handles out: not produced by anything Phase 1 dispatches.
+ *   - X/A/B/W buffer descriptors and C receive lists (v3.52, IPC-1):
+ *     parsed into IPC_Request; services reach their bytes only through
+ *     ipc_buffer_read/ipc_buffer_write. Responses write no X descriptors:
+ *     a service that fills a C buffer writes it directly, and libnx reads
+ *     any output length from the raw data, not from a descriptor.
+ *   - Handle descriptors in the REQUEST direction (v3.52): copy and move
+ *     handles are parsed as the guest's handle values. The send-pid bit
+ *     is parsed; svc_ipc.c replaces the pid with the kernel's.
+ *   - RESPONSE direction (v3.52): output data (IPC_Response::data), copy
+ *     handles (IPC_Response::copy_handles) and moved session objects
+ *     (IPC_Response::out_objects), copy handles first, as HIPC orders
+ *     them.
+ *   - Domains and the Control messages (ConvertCurrentObjectToDomain,
+ *     CloneCurrentObject, QueryPointerBufferSize) are IPC-2.
  *
  * Sessions and handles (v3.49): IPC_Session_Table below is only the
  * storage pool for sessions. Their handles come from the process's
@@ -84,6 +88,8 @@
 #include <stdint.h>
 
 #include "common/result.h"
+#include "common/vmm.h"
+#include "hle/kernel/handle_table.h"
 #include "hle/kernel/tls.h" /* TLS_IPC_COMMAND_BUFFER_BYTES: the single source
                              * for the command-buffer size every function
                              * below bounds-checks against (no magic numbers,
@@ -197,16 +203,74 @@ typedef enum IPC_Message_Type {
 #define IPC_CMIF_MAGIC_SFCI 0x49434653u /* "SFCI" read little-endian */
 #define IPC_CMIF_MAGIC_SFCO 0x4F434653u /* "SFCO" read little-endian */
 
+/* Buffer descriptors (v3.52, IPC-1). Checked against libnx's sf/hipc.h
+ * (HipcStaticDescriptor, HipcBufferDescriptor, HipcRecvListEntry,
+ * hipcMakeRequest):
+ *   X (send static):  2 words. word0: index [5:0], address bits 41:36
+ *                     [11:6], address bits 35:32 [15:12], size [31:16];
+ *                     word1: address bits 31:0.
+ *   A/B/W (buffer):   3 words. size bits 31:0; address bits 31:0;
+ *                     word2: mode [1:0], address bits 57:36 [23:2],
+ *                     size bits 35:32 [27:24], address bits 35:32 [31:28].
+ *   C (receive list): 2 words after the raw data. address bits 31:0;
+ *                     word1: address bits 47:32 [15:0], size [31:16].
+ * The receive list's length comes from word 1's recv_static_mode: 0 is
+ * none, 2 + n is n entries. 2 alone is libnx's HIPC_AUTO_RECV_STATIC,
+ * which libnx's client never sends; Voland reads it as one entry. 1 is
+ * not produced by libnx and is rejected. */
+#define IPC_HIPC_X_DESCRIPTOR_BYTES 8u
+#define IPC_HIPC_BUFFER_DESCRIPTOR_BYTES 12u
+#define IPC_HIPC_RECV_LIST_ENTRY_BYTES 8u
+#define IPC_HIPC_MAX_DESCRIPTORS IPC_HIPC_DESCRIPTOR_COUNT_MASK /* 15 per kind */
+#define IPC_HIPC_RECV_STATIC_MODE_AUTO 2u /* modes above it: mode - 2 entries */
+#define IPC_HIPC_MAX_RECV_LIST_ENTRIES (IPC_HIPC_RECV_STATIC_MODE_MASK - IPC_HIPC_RECV_STATIC_MODE_AUTO)
+
+#define IPC_HIPC_X_INDEX_MASK 0x3Fu
+#define IPC_HIPC_X_ADDRESS_HIGH_SHIFT 6u  /* in word 0 */
+#define IPC_HIPC_X_ADDRESS_HIGH_MASK 0x3Fu
+#define IPC_HIPC_X_ADDRESS_HIGH_POS 36u   /* in the address */
+#define IPC_HIPC_X_ADDRESS_MID_SHIFT 12u
+#define IPC_HIPC_X_ADDRESS_MID_MASK 0xFu
+#define IPC_HIPC_X_ADDRESS_MID_POS 32u
+#define IPC_HIPC_X_SIZE_SHIFT 16u
+#define IPC_HIPC_X_SIZE_MASK 0xFFFFu
+
+#define IPC_HIPC_BUFFER_MODE_MASK 0x3u
+#define IPC_HIPC_BUFFER_ADDRESS_HIGH_SHIFT 2u
+#define IPC_HIPC_BUFFER_ADDRESS_HIGH_MASK 0x3FFFFFu
+#define IPC_HIPC_BUFFER_ADDRESS_HIGH_POS 36u
+#define IPC_HIPC_BUFFER_SIZE_HIGH_SHIFT 24u
+#define IPC_HIPC_BUFFER_SIZE_HIGH_MASK 0xFu
+#define IPC_HIPC_BUFFER_SIZE_HIGH_POS 32u
+#define IPC_HIPC_BUFFER_ADDRESS_MID_SHIFT 28u
+#define IPC_HIPC_BUFFER_ADDRESS_MID_MASK 0xFu
+#define IPC_HIPC_BUFFER_ADDRESS_MID_POS 32u
+
+#define IPC_HIPC_RECV_ADDRESS_HIGH_MASK 0xFFFFu
+#define IPC_HIPC_RECV_ADDRESS_HIGH_POS 32u
+#define IPC_HIPC_RECV_SIZE_SHIFT 16u
+#define IPC_HIPC_RECV_SIZE_MASK 0xFFFFu
+
+/* One buffer the guest described. `gva` is a guest address and untrusted:
+ * services reach the bytes only through ipc_buffer_read/ipc_buffer_write
+ * (vmm underneath, CLAUDE.md rule 3). `aux` is the X descriptor's index or
+ * the A/B/W descriptor's mode; 0 for C. A zero `gva` with zero `size` is
+ * libnx's "no buffer" and is valid. */
+typedef struct IPC_Buffer {
+  uint64_t gva;
+  uint64_t size;
+  uint32_t aux;
+} IPC_Buffer;
+
 typedef struct IPC_Request {
   IPC_Message_Type type; /* REQUEST or CLOSE; nothing else parses */
   uint32_t command_id;   /* CMIF command id; 0 for CLOSE */
   bool has_pid;          /* HIPC special header's send_pid bit */
-  /* Valid iff has_pid. UNTRUSTED: these are the guest's own 8 bytes, not
-   * a kernel-stamped pid - real Horizon overwrites the field in transit,
-   * and libnx leaves it uninitialised. Voland has no process id until the
-   * Phase 2 process object exists; until then no service may read this,
-   * and the field must be overwritten in svc_ipc.c before one does. */
-  uint64_t guest_pid;
+  /* Valid iff has_pid. ipc_request_parse stores the guest's own 8 bytes;
+   * svc_ipc.c overwrites them with the kernel's process id
+   * (process.h's Process.process_id) before dispatch, as Horizon does in
+   * transit, so a service always reads the real pid. */
+  uint64_t pid;
   const uint8_t *data;   /* payload after the CMIF header, `data_size`
                           * bytes; points into the caller's own local copy
                           * of the command buffer (svc_ipc.c) - valid only
@@ -216,14 +280,54 @@ typedef struct IPC_Request {
   uint32_t data_size;    /* up to the end of the declared raw data section;
                           * may exceed the command's own payload by libnx's
                           * halfword/word rounding */
+
+  /* Handles the guest sent, as the guest's own handle values. svc_ipc.c
+   * checks each names a live object before dispatch; a service resolves
+   * them through the handle table. Moved handles leave the guest's table
+   * once the request is delivered (svc_ipc.h). */
+  uint32_t copy_handles[IPC_HIPC_HANDLE_COUNT_MASK];
+  uint32_t copy_handle_count;
+  uint32_t move_handles[IPC_HIPC_HANDLE_COUNT_MASK];
+  uint32_t move_handle_count;
+
+  IPC_Buffer x_buffers[IPC_HIPC_MAX_DESCRIPTORS]; /* send statics */
+  uint32_t x_count;
+  IPC_Buffer a_buffers[IPC_HIPC_MAX_DESCRIPTORS]; /* send (guest -> service) */
+  uint32_t a_count;
+  IPC_Buffer b_buffers[IPC_HIPC_MAX_DESCRIPTORS]; /* receive (service -> guest) */
+  uint32_t b_count;
+  IPC_Buffer w_buffers[IPC_HIPC_MAX_DESCRIPTORS]; /* exchange (both ways) */
+  uint32_t w_count;
+  IPC_Buffer c_buffers[IPC_HIPC_MAX_RECV_LIST_ENTRIES]; /* receive list */
+  uint32_t c_count;
+
+  /* For ipc_buffer_read/write. Set by svc_ipc.c; NULL straight out of
+   * ipc_request_parse, which stays vmm-free. */
+  VMM_Context *vmm;
 } IPC_Request;
 
-/* Maximum handles one IPC response can move out. Phase 1's only producer
- * (sm:'s GetService) emits at most one; this is a small named cap, not a
- * derivation of the HIPC move-handle count field's real range (4 bits,
- * max 15), because nothing here needs more yet - revisit together with
- * the first service that does. */
-#define IPC_MAX_OUT_OBJECTS 1u
+/* Copies `size` bytes at `offset` within `buffer` out of guest memory.
+ * HLE_RESULT_SUCCESS, or InvalidCurrentMemory (hle.h) if the range runs
+ * past the buffer, the request has no vmm, or a page is not readable. */
+HLE_Service_Result ipc_buffer_read(const IPC_Request *req, const IPC_Buffer *buffer,
+                                   uint64_t offset, void *dst, uint64_t size);
+/* The same, into guest memory; pages must be writable. */
+HLE_Service_Result ipc_buffer_write(const IPC_Request *req, const IPC_Buffer *buffer,
+                                    uint64_t offset, const void *src, uint64_t size);
+
+/* Response limits (v3.52). With every out handle in use, the header,
+ * special header, handles, CMIF padding, SFCO header and a full data area
+ * still fit the 0x100-byte command buffer; ipc_response_write checks it. */
+#define IPC_MAX_OUT_OBJECTS 8u
+#define IPC_MAX_OUT_COPY_HANDLES 8u
+#define IPC_MAX_OUT_DATA_BYTES 0x40u
+
+/* A kernel object the guest receives a new handle to (a copy handle).
+ * `object` is the slot in that kind's storage. */
+typedef struct IPC_Out_Handle {
+  Kernel_Object_Kind kind;
+  uint32_t object;
+} IPC_Out_Handle;
 
 typedef struct IPC_Response {
   HLE_Service_Result result; /* becomes the response's SFCO Result */
@@ -231,13 +335,23 @@ typedef struct IPC_Response {
   uint32_t out_object_count; /* <= IPC_MAX_OUT_OBJECTS; svc_ipc.c opens a
                               * session per entry and allocates the real
                               * guest handles ipc_response_write serialises */
+  IPC_Out_Handle copy_handles[IPC_MAX_OUT_COPY_HANDLES];
+  uint32_t copy_handle_count;
+  uint8_t data[IPC_MAX_OUT_DATA_BYTES]; /* after the SFCO header */
+  uint32_t data_size;
 } IPC_Response;
 
 /* Appends `object` to `res` as a handle the guest will receive. False (res
- * unchanged) if IPC_MAX_OUT_OBJECTS is already reached - callers treat
- * that as a command-handler bug, not a guest-triggerable condition, given
- * the cap above. */
+ * unchanged) if IPC_MAX_OUT_OBJECTS is already reached - a command-handler
+ * bug, not a guest-triggerable condition. */
 bool ipc_response_add_move_object(IPC_Response *res, Service_Object object);
+/* Appends a copy handle to (kind, object). Only readable events are
+ * delivered so far (svc_ipc.c); false if the kind is anything else or the
+ * cap is reached. */
+bool ipc_response_add_copy_handle(IPC_Response *res, Kernel_Object_Kind kind, uint32_t object);
+/* Appends `size` bytes to the response's data. False (res unchanged) if
+ * they would not fit IPC_MAX_OUT_DATA_BYTES. */
+bool ipc_response_add_data(IPC_Response *res, const void *bytes, uint32_t size);
 
 /* ------------------------------------------------------------------ */
 /* Session table - see "KNOWN SIMPLIFICATION" above.                   */
@@ -293,19 +407,19 @@ bool ipc_session_free(IPC_Session_Table *table, uint32_t slot);
 /* Parses a HIPC+CMIF request out of `buffer`
  * (TLS_IPC_COMMAND_BUFFER_BYTES bytes). See header comment for the exact
  * supported subset. A CLOSE message parses to `out->type ==
- * IPC_MESSAGE_TYPE_CLOSE` with no CMIF header read.
+ * IPC_MESSAGE_TYPE_CLOSE` with no CMIF header read; its handles and
+ * descriptors are still parsed.
  *   RESULT_INVALID_ARGUMENT  NULL buffer/out, or buffer_size !=
  *                            TLS_IPC_COMMAND_BUFFER_BYTES
  *   RESULT_NOT_IMPLEMENTED   type is neither REQUEST nor CLOSE (TIPC
- *                            included), any X/A/B/W descriptor count or
- *                            receive-list mode, or any request-direction
- *                            copy/move handle count, is nonzero, or the
+ *                            included), recv_static_mode is 1, or the
  *                            raw data is not SFCI
- *   RESULT_MEMORY_FAULT      the declared raw data section runs past
- *                            `buffer_size`, or is too short to hold the
- *                            aligned CMIF header (a malformed guest
- *                            message, not a vmm fault - name kept for the
- *                            same "out of bounds" meaning) */
+ *   RESULT_MEMORY_FAULT      the descriptors, the declared raw data
+ *                            section or the receive list run past
+ *                            `buffer_size`, or the raw data is too short
+ *                            to hold the aligned CMIF header (a malformed
+ *                            guest message, not a vmm fault - name kept
+ *                            for the same "out of bounds" meaning) */
 Error ipc_request_parse(const uint8_t *buffer, uint32_t buffer_size, IPC_Request *out);
 
 /* Dispatches `req` to `object->interface`'s command table (bsearch on
@@ -315,17 +429,19 @@ Error ipc_request_parse(const uint8_t *buffer, uint32_t buffer_size, IPC_Request
  * surface policy, so logging happens there, not here. */
 void ipc_dispatch(Service_Object *object, const IPC_Request *req, IPC_Response *res);
 
-/* Writes `res` as a CMIF response (SFCO + Result, + out handles) into
- * `buffer` (TLS_IPC_COMMAND_BUFFER_BYTES bytes). The HIPC type field is
- * written as 0: libnx's hipcParseResponse/cmifParseResponse never read
- * it. `out_handles[i]` is the
- * real guest handle already allocated (svc_ipc.c) for
- * `res->out_objects[i]`; this function only serialises, it never opens a
- * session itself.
+/* Writes `res` as a CMIF response (SFCO + Result, then res->data, plus
+ * copy and move handles) into `buffer` (TLS_IPC_COMMAND_BUFFER_BYTES
+ * bytes). The HIPC type field is written as 0: libnx's
+ * hipcParseResponse/cmifParseResponse never read it. `copy_handles[i]`
+ * and `out_handles[i]` are the real guest handles already allocated
+ * (svc_ipc.c) for `res->copy_handles[i]` and `res->out_objects[i]`; this
+ * function only serialises, it never opens anything itself.
  *   RESULT_INVALID_ARGUMENT  NULL buffer/res, buffer_size !=
- *                            TLS_IPC_COMMAND_BUFFER_BYTES, or
- *                            out_handle_count != res->out_object_count */
+ *                            TLS_IPC_COMMAND_BUFFER_BYTES, a handle count
+ *                            that differs from the response's, or
+ *                            res->data_size over IPC_MAX_OUT_DATA_BYTES */
 Error ipc_response_write(uint8_t *buffer, uint32_t buffer_size, const IPC_Response *res,
+                         const uint32_t *copy_handles, uint32_t copy_handle_count,
                          const uint32_t *out_handles, uint32_t out_handle_count);
 
 #endif /* SWITCH_HLE_KERNEL_IPC_H */

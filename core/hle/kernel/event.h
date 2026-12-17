@@ -25,14 +25,18 @@
 
 typedef enum Event_Slot_State {
   EVENT_SLOT_FREE = 0,
-  EVENT_SLOT_OPEN,   /* at least one half has a handle */
-  EVENT_SLOT_CLOSED, /* both halves gone; not yet free (see above) */
+  EVENT_SLOT_OPEN,   /* at least one half is referenced */
+  EVENT_SLOT_CLOSED, /* both halves unreferenced; not yet free (see above) */
 } Event_Slot_State;
 
 typedef struct Kernel_Event {
   Event_Slot_State state;
-  bool readable_open;
-  bool writable_open;
+  /* References to each half: one per guest handle, plus one per host
+   * owner (a service that keeps an event and hands out its readable half
+   * as copy handles, ipc.h). v3.52: counts, so one half can have several
+   * handles. */
+  uint32_t readable_refs;
+  uint32_t writable_refs;
   Wait_Object signal;
 } Kernel_Event;
 
@@ -43,15 +47,19 @@ typedef struct Event_Pool {
 /* Every slot FREE. */
 void event_pool_init(Event_Pool *pool);
 
-/* The lowest FREE slot, now OPEN with both halves open and unsignaled;
- * EVENT_NO_SLOT if none is FREE. */
+/* The lowest FREE slot, now OPEN with one reference to each half and
+ * unsignaled; EVENT_NO_SLOT if none is FREE. */
 uint32_t event_pool_create(Event_Pool *pool);
 
 /* The event in `slot` if it is OPEN; NULL otherwise. */
 Kernel_Event *event_pool_get(Event_Pool *pool, uint32_t slot);
 
-/* One half's handle closed. Once both have, the slot is CLOSED. False if
- * the slot is not OPEN or that half was already closed. */
+/* One more reference to a half (a new handle to it). False if the slot is
+ * not OPEN or that half has no reference left to share. */
+bool event_pool_ref_half(Event_Pool *pool, uint32_t slot, bool readable);
+
+/* Drops one reference to a half. Once both halves have none, the slot is
+ * CLOSED. False if the slot is not OPEN or that half has no reference. */
 bool event_pool_release_half(Event_Pool *pool, uint32_t slot, bool readable);
 
 /* A CLOSED slot whose signal no thread waits on becomes FREE. False if

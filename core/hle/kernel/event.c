@@ -16,8 +16,8 @@ uint32_t event_pool_create(Event_Pool *pool) {
     if (event->state != EVENT_SLOT_FREE) continue;
     memset(event, 0, sizeof(*event));
     event->state = EVENT_SLOT_OPEN;
-    event->readable_open = true;
-    event->writable_open = true;
+    event->readable_refs = 1;
+    event->writable_refs = 1;
     return slot;
   }
   return EVENT_NO_SLOT;
@@ -29,13 +29,22 @@ Kernel_Event *event_pool_get(Event_Pool *pool, uint32_t slot) {
   return event->state == EVENT_SLOT_OPEN ? event : NULL;
 }
 
+bool event_pool_ref_half(Event_Pool *pool, uint32_t slot, bool readable) {
+  Kernel_Event *event = event_pool_get(pool, slot);
+  if (!event) return false;
+  uint32_t *refs = readable ? &event->readable_refs : &event->writable_refs;
+  if (*refs == 0 || *refs == UINT32_MAX) return false;
+  (*refs)++;
+  return true;
+}
+
 bool event_pool_release_half(Event_Pool *pool, uint32_t slot, bool readable) {
   Kernel_Event *event = event_pool_get(pool, slot);
   if (!event) return false;
-  bool *half = readable ? &event->readable_open : &event->writable_open;
-  if (!*half) return false;
-  *half = false;
-  if (!event->readable_open && !event->writable_open) event->state = EVENT_SLOT_CLOSED;
+  uint32_t *refs = readable ? &event->readable_refs : &event->writable_refs;
+  if (*refs == 0) return false;
+  (*refs)--;
+  if (event->readable_refs == 0 && event->writable_refs == 0) event->state = EVENT_SLOT_CLOSED;
   return true;
 }
 

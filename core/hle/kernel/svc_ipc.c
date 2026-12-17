@@ -167,7 +167,7 @@ void hle_svc_send_sync_request(HLE_Context *context, CPU_State *cpu_state) {
   }
 
   const Error write_err = ipc_response_write(command_buffer, sizeof(command_buffer), &response,
-                                             out_handles, response.out_object_count);
+                                             NULL, 0, out_handles, response.out_object_count);
   SWITCH_ASSERT_ALWAYS(error_is_ok(write_err),
                        "hle_svc_send_sync_request: ipc_response_write failed on a response this "
                        "function built itself");
