@@ -20,6 +20,7 @@
 #include "check.h"
 
 #include "common/arena.h"
+#include "common/layout.h"
 #include "emulator.h"
 #include "hle/kernel/svc_memory.h"
 #include "hle/loader/exefs.h"
@@ -575,6 +576,188 @@ static void test_sync_end_to_end(void) {
   fixture_buffer_free(&image);
 }
 
+/* GetInfo end to end (DESIGN.md §12, v3.51): the queries libnx's startup
+ * makes (virtmem's regions, the heap's memory sizes, entropy), issued by
+ * real A64 code with the current-process pseudo-handle (MOVN-built
+ * 0xFFFF8001) or handle 0. Each query n stores W0 at data + 16n and X1 at
+ * data + 16n + 8. Encodings from llvm-mc, cross-checked with Keystone.  */
+#define INFO_QUERY_STRIDE 16u
+#define INFO_BSS_BYTES 0x100u
+typedef struct Info_Query {
+  uint32_t type;
+  bool zero_handle;
+} Info_Query;
+static const Info_Query k_info_queries[] = {
+    {2, false},  {3, false},  {4, false},  {5, false},  {6, false},  {7, false}, {11, true},
+    {12, false}, {13, false}, {14, false}, {15, false}, {18, false}, {9, true},
+};
+enum {
+  QUERY_ALIAS_ADDRESS,
+  QUERY_ALIAS_SIZE,
+  QUERY_HEAP_ADDRESS,
+  QUERY_HEAP_SIZE,
+  QUERY_TOTAL_MEMORY,
+  QUERY_USED_MEMORY,
+  QUERY_ENTROPY_0,
+  QUERY_ASLR_ADDRESS,
+  QUERY_ASLR_SIZE,
+  QUERY_STACK_ADDRESS,
+  QUERY_STACK_SIZE,
+  QUERY_PROGRAM_ID,
+  QUERY_RESOURCE_LIMIT, /* defined by Horizon, not answered yet */
+  QUERY_COUNT
+};
+static const NRO_Insn k_info_program[] = {
+    {0x000, 0x14000020u}, /* start: b main */
+    {0x080, 0x1000FC13u}, /* main: adr x19, data */
+    {0x084, 0x128FFFD4u}, /* mov w20, #-32767 */
+    {0x088, 0x52800041u}, /* mov w1, #2 */
+    {0x08C, 0x2A1403E2u}, /* mov w2, w20 */
+    {0x090, 0xD2800003u}, /* mov x3, #0 */
+    {0x094, 0xD4000521u}, /* svc #0x29 */
+    {0x098, 0xB9000260u}, /* str w0, [x19, #0x0] */
+    {0x09C, 0xF9000661u}, /* str x1, [x19, #0x8] */
+    {0x0A0, 0x52800061u}, /* mov w1, #3 */
+    {0x0A4, 0x2A1403E2u}, /* mov w2, w20 */
+    {0x0A8, 0xD2800003u}, /* mov x3, #0 */
+    {0x0AC, 0xD4000521u}, /* svc #0x29 */
+    {0x0B0, 0xB9001260u}, /* str w0, [x19, #0x10] */
+    {0x0B4, 0xF9000E61u}, /* str x1, [x19, #0x18] */
+    {0x0B8, 0x52800081u}, /* mov w1, #4 */
+    {0x0BC, 0x2A1403E2u}, /* mov w2, w20 */
+    {0x0C0, 0xD2800003u}, /* mov x3, #0 */
+    {0x0C4, 0xD4000521u}, /* svc #0x29 */
+    {0x0C8, 0xB9002260u}, /* str w0, [x19, #0x20] */
+    {0x0CC, 0xF9001661u}, /* str x1, [x19, #0x28] */
+    {0x0D0, 0x528000A1u}, /* mov w1, #5 */
+    {0x0D4, 0x2A1403E2u}, /* mov w2, w20 */
+    {0x0D8, 0xD2800003u}, /* mov x3, #0 */
+    {0x0DC, 0xD4000521u}, /* svc #0x29 */
+    {0x0E0, 0xB9003260u}, /* str w0, [x19, #0x30] */
+    {0x0E4, 0xF9001E61u}, /* str x1, [x19, #0x38] */
+    {0x0E8, 0x528000C1u}, /* mov w1, #6 */
+    {0x0EC, 0x2A1403E2u}, /* mov w2, w20 */
+    {0x0F0, 0xD2800003u}, /* mov x3, #0 */
+    {0x0F4, 0xD4000521u}, /* svc #0x29 */
+    {0x0F8, 0xB9004260u}, /* str w0, [x19, #0x40] */
+    {0x0FC, 0xF9002661u}, /* str x1, [x19, #0x48] */
+    {0x100, 0x528000E1u}, /* mov w1, #7 */
+    {0x104, 0x2A1403E2u}, /* mov w2, w20 */
+    {0x108, 0xD2800003u}, /* mov x3, #0 */
+    {0x10C, 0xD4000521u}, /* svc #0x29 */
+    {0x110, 0xB9005260u}, /* str w0, [x19, #0x50] */
+    {0x114, 0xF9002E61u}, /* str x1, [x19, #0x58] */
+    {0x118, 0x52800161u}, /* mov w1, #11 */
+    {0x11C, 0x52800002u}, /* mov w2, #0 */
+    {0x120, 0xD2800003u}, /* mov x3, #0 */
+    {0x124, 0xD4000521u}, /* svc #0x29 */
+    {0x128, 0xB9006260u}, /* str w0, [x19, #0x60] */
+    {0x12C, 0xF9003661u}, /* str x1, [x19, #0x68] */
+    {0x130, 0x52800181u}, /* mov w1, #12 */
+    {0x134, 0x2A1403E2u}, /* mov w2, w20 */
+    {0x138, 0xD2800003u}, /* mov x3, #0 */
+    {0x13C, 0xD4000521u}, /* svc #0x29 */
+    {0x140, 0xB9007260u}, /* str w0, [x19, #0x70] */
+    {0x144, 0xF9003E61u}, /* str x1, [x19, #0x78] */
+    {0x148, 0x528001A1u}, /* mov w1, #13 */
+    {0x14C, 0x2A1403E2u}, /* mov w2, w20 */
+    {0x150, 0xD2800003u}, /* mov x3, #0 */
+    {0x154, 0xD4000521u}, /* svc #0x29 */
+    {0x158, 0xB9008260u}, /* str w0, [x19, #0x80] */
+    {0x15C, 0xF9004661u}, /* str x1, [x19, #0x88] */
+    {0x160, 0x528001C1u}, /* mov w1, #14 */
+    {0x164, 0x2A1403E2u}, /* mov w2, w20 */
+    {0x168, 0xD2800003u}, /* mov x3, #0 */
+    {0x16C, 0xD4000521u}, /* svc #0x29 */
+    {0x170, 0xB9009260u}, /* str w0, [x19, #0x90] */
+    {0x174, 0xF9004E61u}, /* str x1, [x19, #0x98] */
+    {0x178, 0x528001E1u}, /* mov w1, #15 */
+    {0x17C, 0x2A1403E2u}, /* mov w2, w20 */
+    {0x180, 0xD2800003u}, /* mov x3, #0 */
+    {0x184, 0xD4000521u}, /* svc #0x29 */
+    {0x188, 0xB900A260u}, /* str w0, [x19, #0xa0] */
+    {0x18C, 0xF9005661u}, /* str x1, [x19, #0xa8] */
+    {0x190, 0x52800241u}, /* mov w1, #18 */
+    {0x194, 0x2A1403E2u}, /* mov w2, w20 */
+    {0x198, 0xD2800003u}, /* mov x3, #0 */
+    {0x19C, 0xD4000521u}, /* svc #0x29 */
+    {0x1A0, 0xB900B260u}, /* str w0, [x19, #0xb0] */
+    {0x1A4, 0xF9005E61u}, /* str x1, [x19, #0xb8] */
+    {0x1A8, 0x52800121u}, /* mov w1, #9 */
+    {0x1AC, 0x52800002u}, /* mov w2, #0 */
+    {0x1B0, 0xD2800003u}, /* mov x3, #0 */
+    {0x1B4, 0xD4000521u}, /* svc #0x29 */
+    {0x1B8, 0xB900C260u}, /* str w0, [x19, #0xc0] */
+    {0x1BC, 0xF9006661u}, /* str x1, [x19, #0xc8] */
+    {0x1C0, 0xD4000141u}, /* svc #0xa */
+    {0x1C4, 0x14000000u}, /* b . */
+};
+
+static void test_get_info_end_to_end(void) {
+  CHECK(sizeof(k_info_queries) / sizeof(k_info_queries[0]) == QUERY_COUNT);
+  static uint8_t text[0x1000];
+  memset(text, 0, sizeof(text));
+  for (size_t i = 0; i < sizeof(k_info_program) / sizeof(k_info_program[0]); i++) {
+    put_word(text + k_info_program[i].offset, k_info_program[i].word);
+  }
+  static const uint8_t rodata[8] = {0};
+  uint8_t data[16];
+  memset(data, 0, sizeof(data));
+  Fixture_NRO_Params p;
+  memset(&p, 0, sizeof(p));
+  p.text = (Fixture_NRO_Segment){text, sizeof(text), 0};
+  p.rodata = (Fixture_NRO_Segment){rodata, sizeof(rodata), NRO_RODATA_OFFSET};
+  p.data = (Fixture_NRO_Segment){data, sizeof(data), THREADS_DATA_OFFSET};
+  p.bss_size = INFO_BSS_BYTES;
+  Fixture_Buffer image;
+  fixture_build_nro(&p, &image);
+  const Byte_Source source = byte_source_from_memory(image.bytes, image.size);
+
+  Emulator emu;
+  CHECK_OK(emulator_create(&emu));
+  emu.deterministic_time = true;
+  CHECK_OK(emulator_load_program(&emu, &source, 0));
+  Scheduler_Slice slice;
+  uint32_t slices = 0;
+  do {
+    slice = emulator_run_slice(&emu, 4, 0);
+    slices++;
+  } while (slice.kind != SCHEDULER_SLICE_STOPPED && slices < 16);
+
+  if (strcmp(emu.cpu_backend->name, "interpreter") == 0) {
+    CHECK(slice.stop_reason == SCHEDULER_STOP_ALL_EXITED);
+    const uint64_t log = ADDRESS_SPACE_39_START + THREADS_DATA_OFFSET;
+    uint32_t results[QUERY_COUNT];
+    uint64_t values[QUERY_COUNT];
+    for (uint32_t i = 0; i < QUERY_COUNT; i++) {
+      results[i] = read_u32(&emu, log + i * INFO_QUERY_STRIDE);
+      values[i] = read_u64(&emu, log + i * INFO_QUERY_STRIDE + 8);
+      if (i != QUERY_RESOURCE_LIMIT) CHECK(results[i] == HLE_RESULT_SUCCESS);
+    }
+    CHECK(results[QUERY_RESOURCE_LIMIT] == HLE_RESULT_NOT_IMPLEMENTED);
+    /* The layout: code at the start of the space (no ASLR), then alias,
+     * heap and stack back to back (address_space.h). */
+    CHECK(values[QUERY_ASLR_ADDRESS] == ADDRESS_SPACE_39_START);
+    CHECK(values[QUERY_ASLR_SIZE] == ADDRESS_SPACE_39_END - ADDRESS_SPACE_39_START);
+    CHECK(values[QUERY_ALIAS_ADDRESS] > ADDRESS_SPACE_39_START);
+    CHECK(values[QUERY_ALIAS_SIZE] == ADDRESS_SPACE_39_ALIAS_SIZE);
+    CHECK(values[QUERY_HEAP_ADDRESS] == values[QUERY_ALIAS_ADDRESS] + ADDRESS_SPACE_39_ALIAS_SIZE);
+    CHECK(values[QUERY_HEAP_SIZE] == ADDRESS_SPACE_39_HEAP_SIZE);
+    CHECK(values[QUERY_STACK_ADDRESS] == values[QUERY_HEAP_ADDRESS] + ADDRESS_SPACE_39_HEAP_SIZE);
+    CHECK(values[QUERY_STACK_SIZE] == ADDRESS_SPACE_39_STACK_SIZE);
+    /* libnx sizes its heap from these two. */
+    CHECK(values[QUERY_TOTAL_MEMORY] == LAYOUT_GUEST_RAM_APPLICATION_POOL_SIZE);
+    CHECK(values[QUERY_USED_MEMORY] > 0 && values[QUERY_USED_MEMORY] < values[QUERY_TOTAL_MEMORY]);
+    CHECK(values[QUERY_ENTROPY_0] != 0);
+    /* The homebrew default npdm carries no program id. */
+    CHECK(values[QUERY_PROGRAM_ID] == 0);
+  }
+  emulator_unload_program(&emu);
+  CHECK(emu.pages.used_bytes == 0);
+  emulator_destroy(&emu);
+  fixture_buffer_free(&image);
+}
+
 int main(void) {
   /* Build main.npdm, wrap it and two NSO stand-ins in a PFS0, put a RomFS
    * beside it, and wrap both sections in an NCA. */
@@ -783,6 +966,7 @@ int main(void) {
   test_nro_end_to_end();
   test_threads_end_to_end();
   test_sync_end_to_end();
+  test_get_info_end_to_end();
   printf("[loader_smoke] passed\n");
   return 0;
 }

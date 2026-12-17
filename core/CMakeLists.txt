@@ -23,6 +23,7 @@ set(SWITCH_CORE_SOURCES
   hle/kernel/svc_thread.c
   hle/kernel/event.c
   hle/kernel/svc_sync.c
+  hle/kernel/svc_info.c
   hle/kernel/tls.c
   hle/kernel/thread.c
   hle/kernel/scheduler.c
