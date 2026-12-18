@@ -23,6 +23,12 @@ static uint64_t read_u64(const uint8_t *p) {
   return v;
 }
 
+static uint16_t read_u16(const uint8_t *p) {
+  uint16_t v;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
 static void write_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
 
 static uint32_t align_up(uint32_t value, uint32_t align) {
@@ -99,6 +105,7 @@ uint32_t ipc_session_alloc(IPC_Session_Table *table, Service_Object object) {
     table->in_use[i] = true;
     memset(&table->sessions[i], 0, sizeof(table->sessions[i]));
     table->sessions[i].object = object;
+    table->sessions[i].domain = IPC_NO_DOMAIN;
     return i;
   }
   return IPC_NO_SESSION;
@@ -113,6 +120,76 @@ bool ipc_session_free(IPC_Session_Table *table, uint32_t slot) {
   if (!table || slot >= IPC_MAX_SESSIONS || !table->in_use[slot]) return false;
   table->in_use[slot] = false;
   memset(&table->sessions[slot], 0, sizeof(table->sessions[slot]));
+  table->sessions[slot].domain = IPC_NO_DOMAIN;
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Domain table.                                                        */
+/* ------------------------------------------------------------------ */
+
+void ipc_domain_table_init(IPC_Domain_Table *table) {
+  if (!table) return;
+  memset(table, 0, sizeof(*table));
+}
+
+static IPC_Domain *domain_at(IPC_Domain_Table *table, uint32_t domain) {
+  if (!table || domain >= IPC_MAX_DOMAINS || !table->in_use[domain]) return NULL;
+  return &table->domains[domain];
+}
+
+uint32_t ipc_domain_alloc(IPC_Domain_Table *table) {
+  if (!table) return IPC_NO_DOMAIN;
+  for (uint32_t i = 0; i < IPC_MAX_DOMAINS; i++) {
+    if (table->in_use[i]) continue;
+    table->in_use[i] = true;
+    memset(&table->domains[i], 0, sizeof(table->domains[i]));
+    table->domains[i].session_refs = 1;
+    return i;
+  }
+  return IPC_NO_DOMAIN;
+}
+
+bool ipc_domain_ref(IPC_Domain_Table *table, uint32_t domain) {
+  IPC_Domain *d = domain_at(table, domain);
+  if (!d || d->session_refs == UINT32_MAX) return false;
+  d->session_refs++;
+  return true;
+}
+
+bool ipc_domain_unref(IPC_Domain_Table *table, uint32_t domain) {
+  IPC_Domain *d = domain_at(table, domain);
+  if (!d) return false;
+  if (--d->session_refs == 0) {
+    table->in_use[domain] = false;
+    memset(d, 0, sizeof(*d));
+  }
+  return true;
+}
+
+uint32_t ipc_domain_add_object(IPC_Domain_Table *table, uint32_t domain, Service_Object object) {
+  IPC_Domain *d = domain_at(table, domain);
+  if (!d) return IPC_NO_OBJECT_ID;
+  for (uint32_t i = 0; i < IPC_MAX_DOMAIN_OBJECTS; i++) {
+    if (d->live[i]) continue;
+    d->live[i] = true;
+    d->objects[i] = object;
+    return i + 1u;
+  }
+  return IPC_NO_OBJECT_ID;
+}
+
+Service_Object *ipc_domain_object(IPC_Domain_Table *table, uint32_t domain, uint32_t id) {
+  IPC_Domain *d = domain_at(table, domain);
+  if (!d || id == IPC_NO_OBJECT_ID || id > IPC_MAX_DOMAIN_OBJECTS || !d->live[id - 1u]) return NULL;
+  return &d->objects[id - 1u];
+}
+
+bool ipc_domain_remove_object(IPC_Domain_Table *table, uint32_t domain, uint32_t id) {
+  if (!ipc_domain_object(table, domain, id)) return false;
+  IPC_Domain *d = &table->domains[domain];
+  d->live[id - 1u] = false;
+  memset(&d->objects[id - 1u], 0, sizeof(d->objects[id - 1u]));
   return true;
 }
 
@@ -167,7 +244,8 @@ static bool parse_descriptors(const uint8_t *buffer, uint32_t buffer_size, uint3
   return true;
 }
 
-Error ipc_request_parse(const uint8_t *buffer, uint32_t buffer_size, IPC_Request *out) {
+Error ipc_request_parse(const uint8_t *buffer, uint32_t buffer_size, bool is_domain,
+                        IPC_Request *out) {
   if (!buffer || !out || buffer_size != TLS_IPC_COMMAND_BUFFER_BYTES) {
     return ERR(RESULT_INVALID_ARGUMENT, "ipc_request_parse: NULL argument or bad buffer_size");
   }
@@ -190,9 +268,22 @@ Error ipc_request_parse(const uint8_t *buffer, uint32_t buffer_size, IPC_Request
       type >= (uint32_t)IPC_MESSAGE_TYPE_TIPC_REQUEST_BASE) {
     return ERR(RESULT_NOT_IMPLEMENTED, "ipc_request_parse: TIPC messages are deferred (ipc.h)");
   }
-  if (type != (uint32_t)IPC_MESSAGE_TYPE_REQUEST && type != (uint32_t)IPC_MESSAGE_TYPE_CLOSE) {
+  IPC_Message_Type kind;
+  switch (type) {
+  case IPC_MESSAGE_TYPE_REQUEST:
+  case IPC_MESSAGE_TYPE_REQUEST_WITH_CONTEXT:
+    kind = IPC_MESSAGE_TYPE_REQUEST;
+    break;
+  case IPC_MESSAGE_TYPE_CONTROL:
+  case IPC_MESSAGE_TYPE_CONTROL_WITH_CONTEXT:
+    kind = IPC_MESSAGE_TYPE_CONTROL;
+    break;
+  case IPC_MESSAGE_TYPE_CLOSE:
+    kind = IPC_MESSAGE_TYPE_CLOSE;
+    break;
+  default:
     return ERR(RESULT_NOT_IMPLEMENTED,
-              "ipc_request_parse: only Request and Close messages are supported (IPC-1)");
+              "ipc_request_parse: legacy and invalid message types are not supported");
   }
   if (recv_static_mode != 0 && recv_static_mode < IPC_HIPC_RECV_STATIC_MODE_AUTO) {
     return ERR(RESULT_NOT_IMPLEMENTED, "ipc_request_parse: receive-list mode 1 is not produced by libnx");
@@ -256,26 +347,58 @@ Error ipc_request_parse(const uint8_t *buffer, uint32_t buffer_size, IPC_Request
     out->c_count = entries;
   }
 
-  if (type == (uint32_t)IPC_MESSAGE_TYPE_CLOSE) {
+  if (kind == IPC_MESSAGE_TYPE_CLOSE) {
     /* libnx's non-domain Close carries no raw data. */
     out->type = IPC_MESSAGE_TYPE_CLOSE;
     return OK;
   }
 
-  const uint32_t cmif_offset = align_up(data_start, IPC_CMIF_ALIGN);
-  if (cmif_offset + IPC_CMIF_HEADER_BYTES > data_end) {
+  uint32_t cmif_offset = align_up(data_start, IPC_CMIF_ALIGN);
+  uint32_t payload_end = data_end;
+  if (is_domain && kind == IPC_MESSAGE_TYPE_REQUEST) {
+    /* Domain header, then (SendMessage) the payload and the input object
+     * ids; Control messages are never wrapped (ipc.h). */
+    const uint32_t domain_offset = cmif_offset;
+    if (domain_offset + IPC_CMIF_DOMAIN_HEADER_BYTES > data_end) {
+      return ERR(RESULT_MEMORY_FAULT, "ipc_request_parse: raw data too short for the domain header");
+    }
+    const uint8_t *domain = buffer + domain_offset;
+    out->domain_type = domain[IPC_CMIF_DOMAIN_TYPE_OFFSET];
+    out->object_id = read_u32(domain + IPC_CMIF_DOMAIN_OBJECT_ID_OFFSET);
+    out->type = IPC_MESSAGE_TYPE_REQUEST;
+    if (out->domain_type == IPC_CMIF_DOMAIN_CLOSE) return OK;
+    if (out->domain_type != IPC_CMIF_DOMAIN_SEND_MESSAGE) {
+      return ERR(RESULT_NOT_IMPLEMENTED, "ipc_request_parse: unknown domain message type");
+    }
+    const uint32_t num_in = domain[IPC_CMIF_DOMAIN_NUM_IN_OBJECTS_OFFSET];
+    const uint32_t payload_size = read_u16(domain + IPC_CMIF_DOMAIN_DATA_SIZE_OFFSET);
+    if (num_in > IPC_MAX_IN_OBJECTS) {
+      return ERR(RESULT_NOT_IMPLEMENTED, "ipc_request_parse: more input objects than libnx sends");
+    }
+    cmif_offset = domain_offset + IPC_CMIF_DOMAIN_HEADER_BYTES;
+    payload_end = cmif_offset + payload_size;
+    if (payload_size < IPC_CMIF_HEADER_BYTES ||
+        payload_end + num_in * IPC_CMIF_DOMAIN_OBJECT_ID_BYTES > data_end) {
+      return ERR(RESULT_MEMORY_FAULT, "ipc_request_parse: domain payload runs past the raw data");
+    }
+    for (uint32_t i = 0; i < num_in; i++) {
+      out->in_object_ids[i] = read_u32(buffer + payload_end + i * IPC_CMIF_DOMAIN_OBJECT_ID_BYTES);
+    }
+    out->in_object_count = num_in;
+  }
+  if (cmif_offset + IPC_CMIF_HEADER_BYTES > payload_end) {
     return ERR(RESULT_MEMORY_FAULT, "ipc_request_parse: raw data too short for the aligned CMIF header");
   }
   if (read_u32(buffer + cmif_offset + IPC_CMIF_MAGIC_OFFSET) != IPC_CMIF_MAGIC_SFCI) {
     return ERR(RESULT_NOT_IMPLEMENTED, "ipc_request_parse: raw data is not an SFCI (CMIF) request");
   }
   /* Version and token are ignored: version is nonzero only for the
-   * WithContext types rejected above, and no service reads the token. */
+   * WithContext types, and no service reads the token. */
 
-  out->type = IPC_MESSAGE_TYPE_REQUEST;
+  out->type = kind;
   out->command_id = read_u32(buffer + cmif_offset + IPC_CMIF_COMMAND_ID_OFFSET);
   out->data = buffer + cmif_offset + IPC_CMIF_HEADER_BYTES;
-  out->data_size = data_end - (cmif_offset + IPC_CMIF_HEADER_BYTES);
+  out->data_size = payload_end - (cmif_offset + IPC_CMIF_HEADER_BYTES);
   return OK;
 }
 
@@ -326,9 +449,13 @@ void ipc_dispatch(Service_Object *object, const IPC_Request *req, IPC_Response *
 
 Error ipc_response_write(uint8_t *buffer, uint32_t buffer_size, const IPC_Response *res,
                          const uint32_t *copy_handles, uint32_t copy_handle_count,
-                         const uint32_t *out_handles, uint32_t out_handle_count) {
+                         const uint32_t *out_handles, uint32_t out_handle_count,
+                         const uint32_t *object_ids, bool is_domain) {
+  const uint32_t expected_out_handles = is_domain ? 0u : res ? res->out_object_count : 0u;
   if (!buffer || !res || buffer_size != TLS_IPC_COMMAND_BUFFER_BYTES ||
-      copy_handle_count != res->copy_handle_count || out_handle_count != res->out_object_count ||
+      copy_handle_count != res->copy_handle_count || out_handle_count != expected_out_handles ||
+      res->out_object_count > IPC_MAX_OUT_OBJECTS ||
+      (is_domain && res->out_object_count > 0 && !object_ids) ||
       copy_handle_count > IPC_MAX_OUT_COPY_HANDLES || out_handle_count > IPC_MAX_OUT_OBJECTS ||
       (copy_handle_count > 0 && !copy_handles) || (out_handle_count > 0 && !out_handles) ||
       res->data_size > IPC_MAX_OUT_DATA_BYTES) {
@@ -359,10 +486,15 @@ Error ipc_response_write(uint8_t *buffer, uint32_t buffer_size, const IPC_Respon
    * first aligned boundary inside it, the command's output right after.
    * Sized the way libnx sizes requests - a full padding reserve plus the
    * header and the output, rounded up to whole words. */
+  /* A domain response puts its 16-byte domain header first and the
+   * output object ids right after the output (ipc.h). */
   const uint32_t data_start = offset;
-  const uint32_t data_bytes = IPC_CMIF_PADDING_BYTES + IPC_CMIF_HEADER_BYTES +
-                              align_up(res->data_size, IPC_HIPC_DATA_WORD_BYTES);
-  const uint32_t cmif_offset = align_up(data_start, IPC_CMIF_ALIGN);
+  const uint32_t domain_bytes = is_domain ? IPC_CMIF_DOMAIN_HEADER_BYTES : 0u;
+  const uint32_t id_bytes = is_domain ? res->out_object_count * IPC_CMIF_DOMAIN_OBJECT_ID_BYTES : 0u;
+  const uint32_t data_bytes = IPC_CMIF_PADDING_BYTES + domain_bytes + IPC_CMIF_HEADER_BYTES +
+                              align_up(res->data_size + id_bytes, IPC_HIPC_DATA_WORD_BYTES);
+  const uint32_t domain_offset = align_up(data_start, IPC_CMIF_ALIGN);
+  const uint32_t cmif_offset = domain_offset + domain_bytes;
   if (data_start + data_bytes > buffer_size) {
     return ERR(RESULT_INVALID_ARGUMENT, "ipc_response_write: response does not fit the command buffer");
   }
@@ -373,6 +505,13 @@ Error ipc_response_write(uint8_t *buffer, uint32_t buffer_size, const IPC_Respon
   write_u32(buffer + cmif_offset + IPC_CMIF_TOKEN_OFFSET, 0);
   if (res->data_size > 0) {
     memcpy(buffer + cmif_offset + IPC_CMIF_HEADER_BYTES, res->data, res->data_size);
+  }
+  if (is_domain) {
+    write_u32(buffer + domain_offset + IPC_CMIF_DOMAIN_NUM_OUT_OBJECTS_OFFSET, res->out_object_count);
+    const uint32_t ids_offset = cmif_offset + IPC_CMIF_HEADER_BYTES + res->data_size;
+    for (uint32_t i = 0; i < res->out_object_count; i++) {
+      write_u32(buffer + ids_offset + i * IPC_CMIF_DOMAIN_OBJECT_ID_BYTES, object_ids[i]);
+    }
   }
 
   /* Type 0 in word 0: libnx's response parsing never reads it (ipc.h). */

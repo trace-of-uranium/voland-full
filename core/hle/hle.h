@@ -97,6 +97,9 @@ typedef struct HLE_Context
   /* Storage for IPC sessions (ipc.h); a session's handle lives in
    * `handles`, which names a slot here. Per-process, like `handles`. */
   IPC_Session_Table sessions;
+  /* IPC domains (ipc.h, v3.53): shared by the sessions that talk to
+   * them. Per-process, like `sessions`. */
+  IPC_Domain_Table domains;
   /* Kernel events (event.h, v3.50); named from `handles`. Per-process,
    * like `handles`. */
   Event_Pool events;

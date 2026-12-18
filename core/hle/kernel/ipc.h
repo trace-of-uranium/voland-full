@@ -34,15 +34,14 @@
  *   - CMIF in header: magic "SFCI", version, command_id, token (4 x u32).
  *     CMIF out header: magic "SFCO", version, result, token.
  *
- * Scope for this header (Phase 1, "Minimal IPC"):
+ * Scope for this header (Phase 1 "Minimal IPC", grown by IPC-1 and IPC-2):
  *   - IPC_MESSAGE_TYPE_REQUEST is dispatched. IPC_MESSAGE_TYPE_CLOSE is
  *     accepted: libnx's serviceClose sends one through SendSyncRequest
  *     before every svcCloseHandle on a session it owns, so rejecting it
- *     would fail every service teardown. The other CMIF types
- *     (LegacyRequest, LegacyControl, Control and the WithContext forms -
- *     domain conversion, session cloning, pointer-buffer-size query) are
- *     recognised and rejected with RESULT_NOT_IMPLEMENTED; nothing this
- *     phase dispatches needs them, and sm: is never domain-converted.
+ *     would fail every service teardown. CONTROL is handled by svc_ipc.c
+ *     (v3.53), and the WithContext forms parse as REQUEST and CONTROL.
+ *     LegacyRequest and LegacyControl are recognised and rejected with
+ *     RESULT_NOT_IMPLEMENTED; libnx never sends them.
  *   - TIPC (type IPC_MESSAGE_TYPE_TIPC_CLOSE, or IPC_MESSAGE_TYPE_TIPC_
  *     REQUEST_BASE + command id; no SFCI header) is recognised and
  *     rejected with RESULT_NOT_IMPLEMENTED - DEFERRED, not omitted. libnx
@@ -63,8 +62,9 @@
  *     handles (IPC_Response::copy_handles) and moved session objects
  *     (IPC_Response::out_objects), copy handles first, as HIPC orders
  *     them.
- *   - Domains and the Control messages (ConvertCurrentObjectToDomain,
- *     CloneCurrentObject, QueryPointerBufferSize) are IPC-2.
+ *   - Domains and the Control messages (v3.53, IPC-2): see "Domains" and
+ *     "Control request ids" below, the domain table at the end of this
+ *     header, and svc_ipc.h for what each Control request does.
  *
  * Sessions and handles (v3.49): IPC_Session_Table below is only the
  * storage pool for sessions. Their handles come from the process's
@@ -138,6 +138,10 @@ struct Service_Interface {
   const char *name;                /* e.g. "sm:", for trace/coverage */
   const Service_Command *commands; /* sorted by command_id ascending; bsearch'd */
   size_t command_count;
+  /* What QueryPointerBufferSize (Control 3) answers: the size of the
+   * server's pointer buffer for X/C transfers. 0 (an unset field) is "no
+   * pointer buffer", which makes libnx send its auto buffers as A/B. */
+  uint16_t pointer_buffer_size;
 };
 
 /* ------------------------------------------------------------------ */
@@ -203,6 +207,37 @@ typedef enum IPC_Message_Type {
 #define IPC_CMIF_MAGIC_SFCI 0x49434653u /* "SFCI" read little-endian */
 #define IPC_CMIF_MAGIC_SFCO 0x4F434653u /* "SFCO" read little-endian */
 
+/* Domains (v3.53, IPC-2). Checked against libnx's sf/cmif.h
+ * (CmifDomainInHeader, CmifDomainOutHeader, cmifMakeRequest,
+ * cmifMakeCloseRequest, cmifParseResponse). On a domain session a request
+ * carries a 16-byte domain header at the aligned start of the raw data:
+ *   byte 0 type (1 SendMessage, 2 Close), byte 1 number of input objects,
+ *   bytes 2-3 payload size (the CMIF header plus the command's data),
+ *   word 1 target object id, word 2 padding, word 3 token.
+ * The CMIF header and data follow; the input object ids (one word each)
+ * follow the payload. A domain Close carries the domain header only.
+ * Responses carry a 16-byte domain header (word 0: number of output
+ * objects), then SFCO and the output, then the output object ids right
+ * after the output. Control messages are never domain-wrapped. */
+#define IPC_CMIF_DOMAIN_HEADER_BYTES 16u
+#define IPC_CMIF_DOMAIN_TYPE_OFFSET 0u
+#define IPC_CMIF_DOMAIN_NUM_IN_OBJECTS_OFFSET 1u
+#define IPC_CMIF_DOMAIN_DATA_SIZE_OFFSET 2u
+#define IPC_CMIF_DOMAIN_OBJECT_ID_OFFSET 4u
+#define IPC_CMIF_DOMAIN_NUM_OUT_OBJECTS_OFFSET 0u /* response */
+#define IPC_CMIF_DOMAIN_OBJECT_ID_BYTES 4u
+#define IPC_CMIF_DOMAIN_SEND_MESSAGE 1u
+#define IPC_CMIF_DOMAIN_CLOSE 2u
+/* Input objects one request can name. libnx sends at most 8. */
+#define IPC_MAX_IN_OBJECTS 8u
+
+/* Control request ids (libnx's cmif*CurrentObject* helpers). */
+#define IPC_CONTROL_CONVERT_TO_DOMAIN 0u
+#define IPC_CONTROL_COPY_FROM_DOMAIN 1u
+#define IPC_CONTROL_CLONE 2u
+#define IPC_CONTROL_QUERY_POINTER_BUFFER_SIZE 3u
+#define IPC_CONTROL_CLONE_EX 4u
+
 /* Buffer descriptors (v3.52, IPC-1). Checked against libnx's sf/hipc.h
  * (HipcStaticDescriptor, HipcBufferDescriptor, HipcRecvListEntry,
  * hipcMakeRequest):
@@ -263,8 +298,21 @@ typedef struct IPC_Buffer {
 } IPC_Buffer;
 
 typedef struct IPC_Request {
-  IPC_Message_Type type; /* REQUEST or CLOSE; nothing else parses */
-  uint32_t command_id;   /* CMIF command id; 0 for CLOSE */
+  /* REQUEST, CONTROL or CLOSE; the WithContext types parse as REQUEST and
+   * CONTROL (the context token is ignored). */
+  IPC_Message_Type type;
+  uint32_t command_id;   /* CMIF command or Control request id; 0 for CLOSE */
+
+  /* Domain sessions only (v3.53): the domain header's type
+   * (IPC_CMIF_DOMAIN_SEND_MESSAGE or _CLOSE) and target object, and the
+   * input objects the request names. 0 / 0 / none otherwise. svc_ipc.c
+   * resolves each id into `in_objects` before dispatch. */
+  uint32_t domain_type;
+  uint32_t object_id;
+  uint32_t in_object_ids[IPC_MAX_IN_OBJECTS];
+  uint32_t in_object_count;
+  Service_Object in_objects[IPC_MAX_IN_OBJECTS];
+
   bool has_pid;          /* HIPC special header's send_pid bit */
   /* Valid iff has_pid. ipc_request_parse stores the guest's own 8 bytes;
    * svc_ipc.c overwrites them with the kernel's process id
@@ -358,11 +406,6 @@ bool ipc_response_add_data(IPC_Response *res, const void *bytes, uint32_t size);
 /* ------------------------------------------------------------------ */
 
 #define IPC_MAX_SESSIONS ((uint32_t)32)
-/* §12: "Domain state (object table) lives on the session from day one,
- * even while most services are stubs." Sized arbitrarily for Phase 1 -
- * nothing populates it until a service actually converts to a domain
- * (out of scope here; see svc_ipc.h). */
-#define IPC_MAX_DOMAIN_OBJECTS ((uint32_t)16)
 
 /* ipc_session_alloc's "every slot is in use". */
 #define IPC_NO_SESSION ((uint32_t)0xFFFFFFFF)
@@ -373,10 +416,10 @@ typedef struct IPC_Session {
    * fails with the kernel's ConnectionClosed. The handle itself stays
    * open until CloseHandle, as on real Horizon. */
   bool server_closed;
-  bool is_domain; /* Control-message-driven; always false until that
-                   * message type is implemented (see header comment) */
-  Service_Object domain_objects[IPC_MAX_DOMAIN_OBJECTS];
-  uint32_t domain_object_count;
+  /* The IPC_Domain_Table slot this session talks to after
+   * ConvertCurrentObjectToDomain, or IPC_NO_DOMAIN. Sessions cloned from
+   * a domain session share its domain (v3.53). */
+  uint32_t domain;
 } IPC_Session;
 
 typedef struct IPC_Session_Table {
@@ -394,8 +437,49 @@ uint32_t ipc_session_alloc(IPC_Session_Table *table, Service_Object object);
 /* The session in `slot`; NULL if the slot is out of range or free. */
 IPC_Session *ipc_session_at(IPC_Session_Table *table, uint32_t slot);
 
-/* Frees `slot`. False (table unchanged) if it was not in use. */
+/* Frees `slot`. False (table unchanged) if it was not in use. The
+ * caller releases the session's domain reference first (svc_ipc.h). */
 bool ipc_session_free(IPC_Session_Table *table, uint32_t slot);
+
+/* ------------------------------------------------------------------ */
+/* Domain table (v3.53, IPC-2).                                         */
+/* ------------------------------------------------------------------ */
+
+/* A domain is a table of service objects shared by every session that
+ * talks to it; it lives while any of them is open. Object ids are 1-based
+ * (0 means "not a domain request" on the wire), lowest free first. */
+#define IPC_MAX_DOMAINS ((uint32_t)16)
+#define IPC_MAX_DOMAIN_OBJECTS ((uint32_t)64)
+#define IPC_NO_DOMAIN ((uint32_t)0xFFFFFFFF)
+#define IPC_NO_OBJECT_ID ((uint32_t)0)
+
+typedef struct IPC_Domain {
+  Service_Object objects[IPC_MAX_DOMAIN_OBJECTS]; /* id n is objects[n - 1] */
+  bool live[IPC_MAX_DOMAIN_OBJECTS];
+  uint32_t session_refs;
+} IPC_Domain;
+
+typedef struct IPC_Domain_Table {
+  IPC_Domain domains[IPC_MAX_DOMAINS];
+  bool in_use[IPC_MAX_DOMAINS];
+} IPC_Domain_Table;
+
+void ipc_domain_table_init(IPC_Domain_Table *table);
+/* A fresh, empty domain with one session reference: its slot, or
+ * IPC_NO_DOMAIN if every slot is in use. */
+uint32_t ipc_domain_alloc(IPC_Domain_Table *table);
+/* One more session reference. False if `domain` is not in use. */
+bool ipc_domain_ref(IPC_Domain_Table *table, uint32_t domain);
+/* Drops one session reference; the domain and every object in it go
+ * once none is left. False if `domain` is not in use. */
+bool ipc_domain_unref(IPC_Domain_Table *table, uint32_t domain);
+/* Adds `object`: its id, or IPC_NO_OBJECT_ID if the domain is full or not
+ * in use. */
+uint32_t ipc_domain_add_object(IPC_Domain_Table *table, uint32_t domain, Service_Object object);
+/* The object `id` names; NULL if the domain or the id is not live. */
+Service_Object *ipc_domain_object(IPC_Domain_Table *table, uint32_t domain, uint32_t id);
+/* Removes object `id`. False if it was not live. */
+bool ipc_domain_remove_object(IPC_Domain_Table *table, uint32_t domain, uint32_t id);
 
 /* ------------------------------------------------------------------ */
 /* Protocol functions. Pure: no vmm, no TLS, no session table. Operate   */
@@ -408,19 +492,24 @@ bool ipc_session_free(IPC_Session_Table *table, uint32_t slot);
  * (TLS_IPC_COMMAND_BUFFER_BYTES bytes). See header comment for the exact
  * supported subset. A CLOSE message parses to `out->type ==
  * IPC_MESSAGE_TYPE_CLOSE` with no CMIF header read; its handles and
- * descriptors are still parsed.
+ * descriptors are still parsed. `is_domain` is the session's state: a
+ * REQUEST on a domain session is read through its domain header (v3.53),
+ * and a domain Close parses as REQUEST with `domain_type` CLOSE and no
+ * CMIF header.
  *   RESULT_INVALID_ARGUMENT  NULL buffer/out, or buffer_size !=
  *                            TLS_IPC_COMMAND_BUFFER_BYTES
- *   RESULT_NOT_IMPLEMENTED   type is neither REQUEST nor CLOSE (TIPC
- *                            included), recv_static_mode is 1, or the
- *                            raw data is not SFCI
+ *   RESULT_NOT_IMPLEMENTED   type is a legacy or TIPC type,
+ *                            recv_static_mode is 1, the raw data is not
+ *                            SFCI, or the domain header's type is
+ *                            neither SendMessage nor Close
  *   RESULT_MEMORY_FAULT      the descriptors, the declared raw data
  *                            section or the receive list run past
  *                            `buffer_size`, or the raw data is too short
  *                            to hold the aligned CMIF header (a malformed
  *                            guest message, not a vmm fault - name kept
  *                            for the same "out of bounds" meaning) */
-Error ipc_request_parse(const uint8_t *buffer, uint32_t buffer_size, IPC_Request *out);
+Error ipc_request_parse(const uint8_t *buffer, uint32_t buffer_size, bool is_domain,
+                        IPC_Request *out);
 
 /* Dispatches `req` to `object->interface`'s command table (bsearch on
  * command_id). Unknown command id: `res->result` set to
@@ -436,12 +525,16 @@ void ipc_dispatch(Service_Object *object, const IPC_Request *req, IPC_Response *
  * and `out_handles[i]` are the real guest handles already allocated
  * (svc_ipc.c) for `res->copy_handles[i]` and `res->out_objects[i]`; this
  * function only serialises, it never opens anything itself.
+ * With `is_domain` (v3.53) the response is a domain response: moved
+ * objects are not handles but `object_ids[i]` (already added to the
+ * domain) after the output, so `out_handle_count` must be 0.
  *   RESULT_INVALID_ARGUMENT  NULL buffer/res, buffer_size !=
  *                            TLS_IPC_COMMAND_BUFFER_BYTES, a handle count
  *                            that differs from the response's, or
  *                            res->data_size over IPC_MAX_OUT_DATA_BYTES */
 Error ipc_response_write(uint8_t *buffer, uint32_t buffer_size, const IPC_Response *res,
                          const uint32_t *copy_handles, uint32_t copy_handle_count,
-                         const uint32_t *out_handles, uint32_t out_handle_count);
+                         const uint32_t *out_handles, uint32_t out_handle_count,
+                         const uint32_t *object_ids, bool is_domain);
 
 #endif /* SWITCH_HLE_KERNEL_IPC_H */

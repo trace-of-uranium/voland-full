@@ -180,12 +180,18 @@ void hle_svc_send_sync_request(HLE_Context *context, CPU_State *cpu_state) {
 
   IPC_Request request;
   const Error parse_err =
-      ipc_request_parse(command_buffer, sizeof(command_buffer), &request);
+      ipc_request_parse(command_buffer, sizeof(command_buffer), false, &request);
   if (!error_is_ok(parse_err)) {
     log_warn("[hle] SendSyncRequest: malformed or unsupported request on \"%s\" (%s)",
              session_name(session), parse_err.message);
     regs->x[0] = parse_err.code == RESULT_NOT_IMPLEMENTED ? HLE_RESULT_NOT_IMPLEMENTED
                                                            : HLE_RESULT_INVALID_POINTER;
+    return;
+  }
+  if (request.type == IPC_MESSAGE_TYPE_CONTROL) {
+    log_warn("[hle] SendSyncRequest: Control message on \"%s\" is not supported yet",
+             session_name(session));
+    regs->x[0] = HLE_RESULT_NOT_IMPLEMENTED;
     return;
   }
 
@@ -257,7 +263,8 @@ void hle_svc_send_sync_request(HLE_Context *context, CPU_State *cpu_state) {
 
   const Error write_err =
       ipc_response_write(command_buffer, sizeof(command_buffer), &response, copy_handles,
-                         response.copy_handle_count, out_handles, response.out_object_count);
+                         response.copy_handle_count, out_handles, response.out_object_count,
+                         NULL, false);
   SWITCH_ASSERT_ALWAYS(error_is_ok(write_err),
                        "hle_svc_send_sync_request: ipc_response_write failed on a response this "
                        "function built itself");
