@@ -318,6 +318,12 @@ uint32_t svc_close_handle(HLE_Context *context, uint32_t handle) {
   }
   switch (kind) {
   case KERNEL_OBJECT_SESSION: {
+    /* A domain lives while any session to it is open (ipc.h, v3.53). */
+    const IPC_Session *session = ipc_session_at(&context->sessions, object);
+    if (session && session->domain != IPC_NO_DOMAIN) {
+      const bool released = ipc_domain_unref(&context->domains, session->domain);
+      SWITCH_ASSERT_ALWAYS(released, "CloseHandle: a session named a free domain");
+    }
     const bool freed = ipc_session_free(&context->sessions, object);
     SWITCH_ASSERT_ALWAYS(freed, "CloseHandle: a session handle named a free slot");
     break;

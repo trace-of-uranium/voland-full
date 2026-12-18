@@ -35,6 +35,7 @@ void hle_reset_process_state(HLE_Context *context)
   event_pool_init(&context->events);
   context->next_sync_seq = 0;
   ipc_session_table_init(&context->sessions);
+  ipc_domain_table_init(&context->domains);
 }
 
 static const char *svc_name(uint32_t swi)

@@ -153,6 +153,50 @@ static const Fixture_IPC_Message k_fixture_close = {
 static const Fixture_IPC_Message k_fixture_all_descriptors = {
     "every descriptor kind (CMIF)", k_fixture_all_descriptors_words,
     FIXTURE_COUNT(k_fixture_all_descriptors_words)};
+/* A domain request (v3.53): libnx's cmifMakeRequest with object_id 3,
+ * request_id 7, 8 bytes of data and two input objects (ids 5 and 6), no
+ * handles, no buffers.
+ *   actual_size = 16 (pad) + 16 (CmifDomainInHeader) + 2 * 4 (objects)
+ *               + 16 (CmifInHeader) + 8 = 64 -> num_data_words 16.
+ *   data words start at 0x08; cmifGetAlignedDataStart -> 0x10, where the
+ *   domain header sits; CmifInHeader at 0x20, data at 0x30, the object
+ *   ids right after the payload (data_size = 16 + 8) at 0x38. */
+static const Fixture_IPC_Word k_fixture_domain_request_words[] = {
+    {0x00, 0x00000004u}, /* type Request */
+    {0x04, 0x00000010u}, /* num_data_words 16 */
+    {0x10, 0x00180201u}, /* type SendMessage, 2 input objects, data_size 0x18 */
+    {0x14, 0x00000003u}, /* object_id */
+    {0x18, 0x00000000u}, /* padding */
+    {0x1C, 0x00000000u}, /* token */
+    {0x20, 0x49434653u}, /* "SFCI" */
+    {0x24, 0x00000000u},
+    {0x28, 0x00000007u}, /* command 7 */
+    {0x2C, 0x00000000u},
+    {0x30, 0xAABBCCDDu}, /* payload */
+    {0x34, 0x11223344u},
+    {0x38, 0x00000005u}, /* input object ids */
+    {0x3C, 0x00000006u},
+};
+#define FIXTURE_DOMAIN_REQUEST_DATA_OFFSET 0x30u
+#define FIXTURE_DOMAIN_REQUEST_DATA_SIZE 0x08u
+
+/* libnx's cmifMakeCloseRequest(base, 4): a Request whose raw data is the
+ * padding reserve and a domain header of type Close. */
+static const Fixture_IPC_Word k_fixture_domain_close_words[] = {
+    {0x00, 0x00000004u}, /* type Request */
+    {0x04, 0x00000008u}, /* num_data_words (16 + 16) / 4 */
+    {0x10, 0x00000002u}, /* type Close */
+    {0x14, 0x00000004u}, /* object_id */
+    {0x18, 0x00000000u},
+    {0x1C, 0x00000000u},
+};
+
+static const Fixture_IPC_Message k_fixture_domain_request = {
+    "domain SendMessage (CMIF)", k_fixture_domain_request_words,
+    FIXTURE_COUNT(k_fixture_domain_request_words)};
+static const Fixture_IPC_Message k_fixture_domain_close = {
+    "domain Close (CMIF)", k_fixture_domain_close_words,
+    FIXTURE_COUNT(k_fixture_domain_close_words)};
 static const Fixture_IPC_Message k_fixture_tipc_register_client = {
     "RegisterClient (TIPC)", k_fixture_tipc_register_client_words,
     FIXTURE_COUNT(k_fixture_tipc_register_client_words)};
@@ -181,6 +225,7 @@ typedef struct Fixture_Libnx_Response {
   uint32_t magic;
   uint32_t result;
   uint32_t payload_offset; /* the command's output: after CmifOutHeader */
+  uint32_t num_out_objects; /* domain responses: CmifDomainOutHeader */
 } Fixture_Libnx_Response;
 
 static inline uint32_t fixture_read_u32(const uint8_t *buf, uint32_t offset) {
@@ -223,6 +268,27 @@ static inline bool fixture_libnx_read_response(const uint8_t *buf, Fixture_Libnx
   out->result = fixture_read_u32(buf, out->cmif_offset + 8u); /* CmifOutHeader.result */
   out->payload_offset = out->cmif_offset + 16u;               /* sizeof(CmifOutHeader) */
   return out->magic == 0x4F434653u;                           /* CMIF_OUT_HEADER_MAGIC */
+}
+
+/* cmifParseResponse(is_domain = true): the domain header first, SFCO
+ * after it, and the output object ids right after `out_size` bytes of
+ * output (cmifResponseGetObject). */
+static inline bool fixture_libnx_read_domain_response(const uint8_t *buf, uint32_t out_size,
+                                                      Fixture_Libnx_Response *out,
+                                                      uint32_t *object_ids) {
+  /* The plain read looks for SFCO where the domain header is; the
+   * handles and offsets it finds are still right. */
+  (void)fixture_libnx_read_response(buf, out);
+  const uint32_t domain = out->cmif_offset;
+  out->num_out_objects = fixture_read_u32(buf, domain); /* CmifDomainOutHeader */
+  const uint32_t hdr = domain + 16u;                    /* sizeof(CmifDomainOutHeader) */
+  out->magic = fixture_read_u32(buf, hdr);
+  out->result = fixture_read_u32(buf, hdr + 8u);
+  out->payload_offset = hdr + 16u;
+  for (uint32_t i = 0; i < out->num_out_objects && i < FIXTURE_MAX_HANDLES; i++) {
+    object_ids[i] = fixture_read_u32(buf, out->payload_offset + out_size + 4u * i);
+  }
+  return out->magic == 0x4F434653u; /* CMIF_OUT_HEADER_MAGIC */
 }
 
 #endif /* VOLAND_TESTS_IPC_FIXTURES_H */

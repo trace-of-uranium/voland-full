@@ -48,6 +48,10 @@
 #define EXPECT_KERNEL_NOT_FOUND 0xF201u          /* (121 << 9) | 1 */
 #define EXPECT_KERNEL_CONNECTION_CLOSED 0xF601u  /* (123 << 9) | 1 */
 #define EXPECT_SM_NOT_REGISTERED 0x0E15u         /* (7 << 9) | 21 */
+/* The service framework's (module 10), recalled (DESIGN.md §12, v3.53). */
+#define EXPECT_SF_NOT_SUPPORTED 0x020Au          /* (1 << 9) | 10 */
+#define EXPECT_SF_TARGET_NOT_FOUND 0x20A0Au      /* (261 << 9) | 10 */
+#define EXPECT_SF_OUT_OF_DOMAIN_ENTRIES 0x25A0Au /* (301 << 9) | 10 */
 
 static const uint32_t k_caps[] = {0x7u | (44u << 4) | (28u << 10) | (0u << 16) | (2u << 24),
                                   0xFu | (0xFFu << 5)};
@@ -400,6 +404,7 @@ static void test_request_from_another_thread(Test_Env *env) {
  * nothing reuses ipc.c's reading of the format. */
 
 #define HIPC_TYPE_REQUEST 4u
+#define HIPC_TYPE_CONTROL 5u
 #define HIPC_NUM_X_SHIFT 16u
 #define HIPC_NUM_A_SHIFT 20u
 #define HIPC_NUM_B_SHIFT 24u
@@ -430,6 +435,14 @@ typedef struct Test_Request {
   uint32_t x_count, a_count, b_count, c_count;
   uint32_t words[TEST_MAX_WORDS];
   uint32_t word_count;
+  /* v3.53: a Control request, or a domain request to `object_id` (libnx's
+   * cmifMakeRequest with object_id set; `domain_close` is
+   * cmifMakeCloseRequest's domain form) naming `in_objects`. */
+  bool control;
+  uint32_t object_id;
+  bool domain_close;
+  uint32_t in_objects[TEST_MAX_HANDLES];
+  uint32_t in_object_count;
 } Test_Request;
 
 static uint32_t put(uint8_t *buf, uint32_t at, uint32_t value) {
@@ -471,20 +484,38 @@ static void build(uint8_t *buf, const Test_Request *r) {
   for (uint32_t i = 0; i < r->b_count; i++) at = put_buffer(buf, at, r->b[i]);
   const uint32_t data_words_at = at;
   uint32_t data = (at + 15u) & ~15u;
-  data = put(buf, data, CMIF_IN_MAGIC);
-  data = put(buf, data, 0);
-  data = put(buf, data, r->command);
-  data = put(buf, data, 0);
-  for (uint32_t i = 0; i < r->word_count; i++) data = put(buf, data, r->words[i]);
-  /* libnx sizes the raw data as 16 bytes of padding + header + payload. */
-  const uint32_t num_data_words = (16u + 16u + r->word_count * 4u + 3u) / 4u;
+  const bool domain = r->object_id != 0;
+  const uint32_t payload_size = 16u + r->word_count * 4u; /* CmifInHeader + data */
+  if (domain) {
+    /* CmifDomainInHeader: type, num_in_objects, data_size; object_id;
+     * padding; token. A domain Close carries nothing after it. */
+    data = put(buf, data, (r->domain_close ? 2u : 1u) | (r->in_object_count << 8) |
+                              ((r->domain_close ? 0u : payload_size) << 16));
+    data = put(buf, data, r->object_id);
+    data = put(buf, data, 0);
+    data = put(buf, data, 0);
+  }
+  if (!r->domain_close) {
+    data = put(buf, data, CMIF_IN_MAGIC);
+    data = put(buf, data, 0);
+    data = put(buf, data, r->command);
+    data = put(buf, data, 0);
+    for (uint32_t i = 0; i < r->word_count; i++) data = put(buf, data, r->words[i]);
+    for (uint32_t i = 0; i < r->in_object_count; i++) data = put(buf, data, r->in_objects[i]);
+  }
+  /* libnx sizes the raw data as 16 bytes of padding + the domain header
+   * and input objects + header + payload (a domain Close: padding and the
+   * domain header only). */
+  const uint32_t num_data_words =
+      r->domain_close ? (16u + 16u) / 4u
+                      : (16u + (domain ? 16u + r->in_object_count * 4u : 0u) + payload_size + 3u) / 4u;
   uint32_t recv = data_words_at + num_data_words * 4u;
   for (uint32_t i = 0; i < r->c_count; i++) {
     recv = put(buf, recv, (uint32_t)r->c[i].address);
     recv = put(buf, recv, (uint32_t)((r->c[i].address >> 32) & 0xFFFFu) |
                               (uint32_t)(r->c[i].size << 16));
   }
-  put(buf, 0, HIPC_TYPE_REQUEST | (r->x_count << HIPC_NUM_X_SHIFT) |
+  put(buf, 0, (r->control ? HIPC_TYPE_CONTROL : HIPC_TYPE_REQUEST) | (r->x_count << HIPC_NUM_X_SHIFT) |
                   (r->a_count << HIPC_NUM_A_SHIFT) | (r->b_count << HIPC_NUM_B_SHIFT));
   put(buf, 4, num_data_words | ((r->c_count != 0 ? r->c_count + 2u : 0u) << HIPC_RECV_MODE_SHIFT) |
                   (special ? HIPC_HAS_SPECIAL : 0u));
@@ -525,11 +556,23 @@ typedef struct Test_Service_State {
   uint32_t moves[TEST_MAX_HANDLES];
   uint32_t move_count;
   uint32_t sub_opened;
+  Service_Object in_objects[TEST_MAX_HANDLES];
+  uint32_t in_object_count;
 } Test_Service_State;
 
 static Test_Service_State g_test_service;
+#define TEST_SUB_MARKER 0x5B5B5B5Bu
+static HLE_Service_Result test_sub_who(Service_Object *self, const IPC_Request *req,
+                                      IPC_Response *res) {
+  (void)self;
+  (void)req;
+  const uint32_t marker = TEST_SUB_MARKER;
+  CHECK(ipc_response_add_data(res, &marker, sizeof(marker)));
+  return HLE_RESULT_SUCCESS;
+}
+static const Service_Command k_test_sub_commands[] = {{0, test_sub_who, "WhoAmI"}};
 static const Service_Interface k_test_sub_interface = {
-    .name = "test-sub", .commands = NULL, .command_count = 0};
+    .name = "test-sub", .commands = k_test_sub_commands, .command_count = 1};
 
 static HLE_Service_Result test_echo(Service_Object *self, const IPC_Request *req,
                                     IPC_Response *res) {
@@ -608,6 +651,10 @@ static HLE_Service_Result test_take(Service_Object *self, const IPC_Request *req
   g_test_service.pid = req->pid;
   g_test_service.copy_count = req->copy_handle_count;
   g_test_service.move_count = req->move_handle_count;
+  g_test_service.in_object_count = req->in_object_count;
+  for (uint32_t i = 0; i < req->in_object_count && i < TEST_MAX_HANDLES; i++) {
+    g_test_service.in_objects[i] = req->in_objects[i];
+  }
   for (uint32_t i = 0; i < req->copy_handle_count && i < TEST_MAX_HANDLES; i++) {
     g_test_service.copies[i] = req->copy_handles[i];
   }
@@ -625,9 +672,11 @@ static const Service_Command k_test_commands[] = {
     {TEST_CMD_TAKE, test_take, "Take"},
     {TEST_CMD_MIXED, test_mixed, "Mixed"},
 };
+#define TEST_POINTER_BUFFER_SIZE 0x500u
 static const Service_Interface k_test_interface = {
     .name = "test-ipc", .commands = k_test_commands,
-    .command_count = sizeof(k_test_commands) / sizeof(k_test_commands[0])};
+    .command_count = sizeof(k_test_commands) / sizeof(k_test_commands[0]),
+    .pointer_buffer_size = TEST_POINTER_BUFFER_SIZE};
 
 /* Registers test-ipc (once per program) and opens a session to it. */
 static uint32_t open_test_service(Test_Env *env) {
@@ -873,6 +922,234 @@ static void test_write_back_fault_closes_copy_handle(Test_Env *env) {
   CHECK(close_handle(env, service) == HLE_RESULT_SUCCESS);
 }
 
+/* --- Domains and Control messages (v3.53) --- */
+
+static uint32_t domains_in_use(const Test_Env *env) {
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < IPC_MAX_DOMAINS; i++) count += env->emu.hle.domains.in_use[i] ? 1u : 0u;
+  return count;
+}
+
+static uint32_t live_objects(Test_Env *env, uint32_t domain) {
+  uint32_t count = 0;
+  for (uint32_t id = 1; id <= IPC_MAX_DOMAIN_OBJECTS; id++) {
+    count += ipc_domain_object(&env->emu.hle.domains, domain, id) ? 1u : 0u;
+  }
+  return count;
+}
+
+static Fixture_Libnx_Response read_domain(Test_Env *env, uint32_t out_size, uint32_t *ids) {
+  uint8_t buf[TLS_IPC_COMMAND_BUFFER_BYTES];
+  read_tls(env, buf);
+  Fixture_Libnx_Response view;
+  CHECK(fixture_libnx_read_domain_response(buf, out_size, &view, ids));
+  return view;
+}
+
+/* A Control request with up to one word of input; the plain response. */
+static Fixture_Libnx_Response control(Test_Env *env, uint32_t handle, uint32_t id,
+                                      const uint32_t *word) {
+  Test_Request r = {.command = id, .control = true};
+  if (word) {
+    r.words[0] = *word;
+    r.word_count = 1;
+  }
+  CHECK(send_request(env, handle, &r) == HLE_RESULT_SUCCESS);
+  return read_response(env);
+}
+
+static void test_domains(Test_Env *env) {
+  const uint32_t service = open_test_service(env);
+  const uint32_t sessions_before = sessions_in_use(&env->emu);
+  uint32_t ids[FIXTURE_MAX_HANDLES];
+
+  /* QueryPointerBufferSize: the interface's value; 0 when unset. */
+  Fixture_Libnx_Response view = control(env, service, 3, NULL);
+  CHECK(view.result == HLE_RESULT_SUCCESS);
+  CHECK((payload_word(env, &view, 0) & 0xFFFFu) == TEST_POINTER_BUFFER_SIZE);
+  const uint32_t sm_handle = connect_sm(env);
+  view = control(env, sm_handle, 3, NULL);
+  CHECK(view.result == HLE_RESULT_SUCCESS && (payload_word(env, &view, 0) & 0xFFFFu) == 0);
+  /* Not a domain yet: nothing to copy from. An unknown Control id. */
+  const uint32_t one = 1;
+  CHECK(control(env, service, 1, &one).result == EXPECT_SF_TARGET_NOT_FOUND);
+  CHECK(control(env, service, 9, NULL).result == EXPECT_KERNEL_NOT_IMPLEMENTED);
+
+  /* ConvertCurrentObjectToDomain: the session's object is id 1. */
+  view = control(env, service, 0, NULL);
+  CHECK(view.result == HLE_RESULT_SUCCESS && payload_word(env, &view, 0) == 1);
+  const IPC_Session *session = session_of(env, service);
+  CHECK(session->domain != IPC_NO_DOMAIN && domains_in_use(env) == 1);
+  const uint32_t domain = session->domain;
+  CHECK(control(env, service, 0, NULL).result == EXPECT_SF_NOT_SUPPORTED);
+  CHECK(domains_in_use(env) == 1 && live_objects(env, domain) == 1);
+  /* A domain session still answers Control, unwrapped. */
+  view = control(env, service, 3, NULL);
+  CHECK((payload_word(env, &view, 0) & 0xFFFFu) == TEST_POINTER_BUFFER_SIZE);
+
+  /* Echo through object 1, with buffers. */
+  const uint64_t src = data_page(env);
+  const uint64_t dst = src + 0x800u;
+  const uint8_t pattern[8] = {9, 8, 7, 6, 5, 4, 3, 2};
+  CHECK_OK(vmm_write_block(env->emu.vmm, src, pattern, sizeof(pattern)));
+  Test_Request r = {.command = TEST_CMD_ECHO, .object_id = 1, .a_count = 1, .b_count = 1};
+  r.a[0] = (Test_Buffer){src, sizeof(pattern)};
+  r.b[0] = (Test_Buffer){dst, 0x10};
+  CHECK(send_request(env, service, &r) == HLE_RESULT_SUCCESS);
+  view = read_domain(env, 4, ids);
+  CHECK(view.result == HLE_RESULT_SUCCESS && view.num_out_objects == 0);
+  CHECK(payload_word(env, &view, 0) == sizeof(pattern));
+  uint8_t got[sizeof(pattern)];
+  CHECK_OK(vmm_read_block(env->emu.vmm, dst, got, sizeof(got)));
+  CHECK(memcmp(got, pattern, sizeof(got)) == 0);
+  /* A plain request on a domain session does not parse. */
+  r.object_id = 0;
+  CHECK(send_request(env, service, &r) == EXPECT_KERNEL_NOT_IMPLEMENTED);
+
+  /* Moved objects become ids in the domain, not sessions. */
+  r = (Test_Request){.command = TEST_CMD_OPEN_SUB, .object_id = 1};
+  CHECK(send_request(env, service, &r) == HLE_RESULT_SUCCESS);
+  view = read_domain(env, 0, ids);
+  CHECK(view.result == HLE_RESULT_SUCCESS && view.num_out_objects == 2 && view.num_move_handles == 0);
+  CHECK(ids[0] == 2 && ids[1] == 3);
+  CHECK(sessions_in_use(&env->emu) == sessions_before + 1u); /* + sm: */
+  r = (Test_Request){.command = 0, .object_id = 2};
+  CHECK(send_request(env, service, &r) == HLE_RESULT_SUCCESS);
+  view = read_domain(env, 4, ids);
+  CHECK(view.result == HLE_RESULT_SUCCESS && payload_word(env, &view, 0) == TEST_SUB_MARKER);
+
+  /* Input objects reach the handler as service objects. */
+  r = (Test_Request){.command = TEST_CMD_TAKE, .object_id = 1, .in_object_count = 2};
+  r.in_objects[0] = 3;
+  r.in_objects[1] = 1;
+  g_test_service.in_object_count = 0;
+  CHECK(send_request(env, service, &r) == HLE_RESULT_SUCCESS);
+  CHECK(read_domain(env, 0, ids).result == HLE_RESULT_SUCCESS);
+  CHECK(g_test_service.in_object_count == 2);
+  CHECK(g_test_service.in_objects[0].interface == &k_test_sub_interface);
+  CHECK(g_test_service.in_objects[1].interface == &k_test_interface);
+  /* Unknown ids, as input or as target, never reach a handler. */
+  g_test_service.in_object_count = 99;
+  r.in_objects[1] = 9;
+  CHECK(send_request(env, service, &r) == HLE_RESULT_SUCCESS);
+  CHECK(read_domain(env, 0, ids).result == EXPECT_SF_TARGET_NOT_FOUND);
+  CHECK(g_test_service.in_object_count == 99);
+  r = (Test_Request){.command = 0, .object_id = 9};
+  CHECK(send_request(env, service, &r) == HLE_RESULT_SUCCESS);
+  CHECK(read_domain(env, 0, ids).result == EXPECT_SF_TARGET_NOT_FOUND);
+
+  /* Domain Close frees one id. */
+  r = (Test_Request){.object_id = 3, .domain_close = true};
+  CHECK(send_request(env, service, &r) == HLE_RESULT_SUCCESS);
+  CHECK(read_domain(env, 0, ids).result == HLE_RESULT_SUCCESS);
+  CHECK(ipc_domain_object(&env->emu.hle.domains, domain, 3) == NULL);
+  CHECK(ipc_domain_object(&env->emu.hle.domains, domain, 2) != NULL);
+  CHECK(send_request(env, service, &r) == HLE_RESULT_SUCCESS);
+  CHECK(read_domain(env, 0, ids).result == EXPECT_SF_TARGET_NOT_FOUND);
+
+  /* Clones join the same domain; Ex's tag is ignored. */
+  view = control(env, service, 2, NULL);
+  CHECK(view.result == HLE_RESULT_SUCCESS && view.num_move_handles == 1);
+  const uint32_t clone = view.move_handles[0];
+  const uint32_t tag = 0x1234;
+  view = control(env, service, 4, &tag);
+  CHECK(view.result == HLE_RESULT_SUCCESS && view.num_move_handles == 1);
+  const uint32_t clone_ex = view.move_handles[0];
+  CHECK(session_of(env, clone)->domain == domain && session_of(env, clone_ex)->domain == domain);
+  CHECK(env->emu.hle.domains.domains[domain].session_refs == 3);
+  r = (Test_Request){.command = 0, .object_id = 2};
+  CHECK(send_request(env, clone_ex, &r) == HLE_RESULT_SUCCESS);
+  CHECK(read_domain(env, 4, ids).result == HLE_RESULT_SUCCESS);
+
+  /* CopyFromCurrentDomain: a plain session to one object. */
+  const uint32_t two = 2, nine = 9;
+  view = control(env, clone, 1, &two);
+  CHECK(view.result == HLE_RESULT_SUCCESS && view.num_move_handles == 1);
+  const uint32_t copied = view.move_handles[0];
+  const IPC_Session *copy_session = session_of(env, copied);
+  CHECK(copy_session->domain == IPC_NO_DOMAIN && copy_session->object.interface == &k_test_sub_interface);
+  r = (Test_Request){.command = 0};
+  CHECK(send_request(env, copied, &r) == HLE_RESULT_SUCCESS);
+  view = read_response(env);
+  CHECK(view.result == HLE_RESULT_SUCCESS && payload_word(env, &view, 0) == TEST_SUB_MARKER);
+  CHECK(control(env, clone, 1, &nine).result == EXPECT_SF_TARGET_NOT_FOUND);
+  CHECK(close_handle(env, copied) == HLE_RESULT_SUCCESS);
+
+  /* A full domain: the answer's objects all go, or none. */
+  const uint32_t live = live_objects(env, domain);
+  while (live_objects(env, domain) < IPC_MAX_DOMAIN_OBJECTS - 1u) {
+    CHECK(ipc_domain_add_object(&env->emu.hle.domains, domain, (Service_Object){0}) != IPC_NO_OBJECT_ID);
+  }
+  r = (Test_Request){.command = TEST_CMD_OPEN_SUB, .object_id = 1};
+  CHECK(send_request(env, service, &r) == HLE_RESULT_SUCCESS);
+  view = read_domain(env, 0, ids);
+  CHECK(view.result == EXPECT_SF_OUT_OF_DOMAIN_ENTRIES && view.num_out_objects == 0);
+  CHECK(live_objects(env, domain) == IPC_MAX_DOMAIN_OBJECTS - 1u);
+  for (uint32_t id = IPC_MAX_DOMAIN_OBJECTS; id > 0 && live_objects(env, domain) > live; id--) {
+    if (id != 1 && id != 2) (void)ipc_domain_remove_object(&env->emu.hle.domains, domain, id);
+  }
+  CHECK(live_objects(env, domain) == live);
+
+  /* The answer never reaches the guest: its ids go again. */
+  const uint64_t tls_page = env->emu.process.main_thread_tls_gva & ~(uint64_t)(PAGE - 1u);
+  uint8_t buf[TLS_IPC_COMMAND_BUFFER_BYTES];
+  build(buf, &r);
+  CHECK_OK(vmm_write_block(env->emu.vmm, env->emu.process.main_thread_tls_gva, buf, sizeof(buf)));
+  CHECK_OK(vmm_reprotect(env->emu.vmm, tls_page, PAGE, VMM_PERM_R));
+  env->regs->x[0] = service;
+  svc(env, SVC_SEND_SYNC_REQUEST);
+  CHECK(env->regs->x[0] == EXPECT_KERNEL_INVALID_ADDRESS);
+  CHECK(live_objects(env, domain) == live);
+  CHECK_OK(vmm_reprotect(env->emu.vmm, tls_page, PAGE, VMM_PERM_RW));
+
+  /* A clone that cannot get a handle leaves no reference behind. */
+  uint32_t fillers[HANDLE_TABLE_CAPACITY];
+  uint32_t filled = 0;
+  while (error_is_ok(handle_table_add(&env->emu.hle.handles, KERNEL_OBJECT_THREAD, 0, &fillers[filled]))) filled++;
+  Test_Request clone_request = {.command = 2, .control = true};
+  CHECK(send_request(env, service, &clone_request) == EXPECT_KERNEL_OUT_OF_HANDLES);
+  CHECK(env->emu.hle.domains.domains[domain].session_refs == 3);
+  for (uint32_t i = 0; i < filled; i++) CHECK(handle_table_remove(&env->emu.hle.handles, fillers[i], NULL, NULL));
+
+  /* The domain lives while any session to it is open. */
+  CHECK(close_handle(env, service) == HLE_RESULT_SUCCESS);
+  CHECK(close_handle(env, clone_ex) == HLE_RESULT_SUCCESS);
+  CHECK(domains_in_use(env) == 1);
+  r = (Test_Request){.command = 0, .object_id = 2};
+  CHECK(send_request(env, clone, &r) == HLE_RESULT_SUCCESS);
+  CHECK(read_domain(env, 4, ids).result == HLE_RESULT_SUCCESS);
+  CHECK(close_handle(env, clone) == HLE_RESULT_SUCCESS);
+  CHECK(domains_in_use(env) == 0);
+  CHECK(close_handle(env, sm_handle) == HLE_RESULT_SUCCESS);
+}
+
+/* Conversions that cannot complete leave the session as it was. */
+static void test_conversion_rollback(Test_Env *env) {
+  const uint32_t service = open_test_service(env);
+  /* No free domain. */
+  uint32_t taken[IPC_MAX_DOMAINS];
+  for (uint32_t i = 0; i < IPC_MAX_DOMAINS; i++) taken[i] = ipc_domain_alloc(&env->emu.hle.domains);
+  CHECK(taken[IPC_MAX_DOMAINS - 1] != IPC_NO_DOMAIN);
+  CHECK(control(env, service, 0, NULL).result == EXPECT_SF_OUT_OF_DOMAIN_ENTRIES);
+  CHECK(session_of(env, service)->domain == IPC_NO_DOMAIN);
+  for (uint32_t i = 0; i < IPC_MAX_DOMAINS; i++) CHECK(ipc_domain_unref(&env->emu.hle.domains, taken[i]));
+  /* The answer faults on its way back. */
+  uint8_t buf[TLS_IPC_COMMAND_BUFFER_BYTES];
+  const Test_Request convert = {.command = 0, .control = true};
+  build(buf, &convert);
+  CHECK_OK(vmm_write_block(env->emu.vmm, env->emu.process.main_thread_tls_gva, buf, sizeof(buf)));
+  const uint64_t tls_page = env->emu.process.main_thread_tls_gva & ~(uint64_t)(PAGE - 1u);
+  CHECK_OK(vmm_reprotect(env->emu.vmm, tls_page, PAGE, VMM_PERM_R));
+  env->regs->x[0] = service;
+  svc(env, SVC_SEND_SYNC_REQUEST);
+  CHECK(env->regs->x[0] == EXPECT_KERNEL_INVALID_ADDRESS);
+  CHECK(session_of(env, service)->domain == IPC_NO_DOMAIN && domains_in_use(env) == 0);
+  CHECK_OK(vmm_reprotect(env->emu.vmm, tls_page, PAGE, VMM_PERM_RW));
+  /* It still converts afterwards; unload frees the domain. */
+  CHECK(control(env, service, 0, NULL).result == HLE_RESULT_SUCCESS);
+  CHECK(domains_in_use(env) == 1);
+}
+
 /* --- Program lifecycle --- */
 
 static void test_sessions_do_not_survive_unload(Test_Env *env, const Byte_Source *nca) {
@@ -881,7 +1158,7 @@ static void test_sessions_do_not_survive_unload(Test_Env *env, const Byte_Source
   for (uint32_t cycle = 0; cycle < LOAD_CYCLES; cycle++) {
     const uint32_t leaked = connect_sm(env);
     emulator_unload_program(&env->emu);
-    CHECK(sessions_in_use(&env->emu) == 0);
+    CHECK(sessions_in_use(&env->emu) == 0 && domains_in_use(env) == 0);
     load(env, nca);
     CHECK(send_fixture(env, leaked, &k_fixture_register_client) == EXPECT_KERNEL_INVALID_HANDLE);
   }
@@ -904,7 +1181,10 @@ int main(void) {
   test_buffers(&env);
   test_handles_and_pid(&env);
   test_write_back_fault_closes_copy_handle(&env);
+  test_domains(&env);
+  test_conversion_rollback(&env);
   emulator_unload_program(&env.emu);
+  CHECK(domains_in_use(&env) == 0); /* the converted session's domain went with it */
   load(&env, &nca);
   test_full_handle_table(&env);
   emulator_unload_program(&env.emu);

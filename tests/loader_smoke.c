@@ -762,10 +762,14 @@ static void test_get_info_end_to_end(void) {
 }
 
 
-/* IPC end to end (DESIGN.md §12, v3.52): libnx's way of reaching a
- * service, from real A64 code. ConnectToNamedPort("sm:"), RegisterClient
- * (with a pid), GetServiceHandle("test-ipc"), then a request whose A
- * buffer the service copies into its B buffer, and CloseHandle on both.
+/* IPC end to end (DESIGN.md §12, v3.52 and v3.53): libnx's way of
+ * reaching a service, from real A64 code. ConnectToNamedPort("sm:"),
+ * RegisterClient (with a pid), GetServiceHandle("test-ipc"), then a
+ * request whose A buffer the service copies into its B buffer. Then
+ * (v3.53) ConvertCurrentObjectToDomain, the same echo through object 1,
+ * OpenSub, whose object id the program patches into a call to the sub
+ * object and into a domain Close of it, and QueryPointerBufferSize.
+ * CloseHandle on both sessions last.
  * The requests are prebuilt in .rodata (libnx's bytes for the sm: ones,
  * hipc.h's layout for the echo); `copy` moves 0x40 bytes of one into the
  * TLS command buffer. The log in .data holds each SVC's W0, the echo's
@@ -778,8 +782,18 @@ static void test_get_info_end_to_end(void) {
 #define IPC_PORT_NAME_AT 0xC0u
 #define IPC_SOURCE_AT 0x100u
 #define IPC_SOURCE_BYTES 0x20u
-#define IPC_LOG_BYTES 0x20u
-#define IPC_DEST_AT 0x40u /* in .bss, after the log */
+#define IPC_CONVERT_AT 0x140u
+#define IPC_DOMAIN_ECHO_AT 0x180u
+#define IPC_OPEN_SUB_AT 0x1C0u
+#define IPC_SUB_CALL_AT 0x200u
+#define IPC_SUB_CLOSE_AT 0x240u
+#define IPC_QUERY_AT 0x280u
+#define IPC_RODATA_BYTES 0x300u
+#define IPC_LOG_BYTES 0x70u
+#define IPC_DEST_AT 0x80u        /* in .bss, after the log */
+#define IPC_DOMAIN_DEST_AT 0xC0u /* the domain echo's B buffer */
+#define IPC_POINTER_BUFFER_SIZE 0x500u
+#define IPC_SUB_MARKER 0x5B5B5B5Bu
 #define IPC_BSS_BYTES 0x100u
 enum {
   IPC_LOG_CONNECT,
@@ -790,6 +804,25 @@ enum {
   IPC_LOG_ECHO_WORD,
   IPC_LOG_CLOSE_SERVICE,
   IPC_LOG_CLOSE_SM,
+  /* v3.53, from 0x20 */
+  IPC_LOG_CONVERT,
+  IPC_LOG_CONVERT_RESULT,
+  IPC_LOG_CONVERT_ID,
+  IPC_LOG_DOMAIN_ECHO,
+  IPC_LOG_DOMAIN_ECHO_RESULT,
+  IPC_LOG_DOMAIN_ECHO_WORD,
+  IPC_LOG_OPEN_SUB,
+  IPC_LOG_OPEN_SUB_RESULT,
+  IPC_LOG_OPEN_SUB_COUNT,
+  IPC_LOG_SUB_ID,
+  IPC_LOG_SUB_CALL,
+  IPC_LOG_SUB_CALL_RESULT,
+  IPC_LOG_SUB_CALL_WORD,
+  IPC_LOG_SUB_CLOSE,
+  IPC_LOG_SUB_CLOSE_RESULT,
+  IPC_LOG_QUERY,
+  IPC_LOG_QUERY_RESULT,
+  IPC_LOG_QUERY_SIZE,
 };
 static const NRO_Insn k_ipc_program[] = {
     {0x000, 0x14000020u}, /* start: b main */
@@ -801,18 +834,18 @@ static const NRO_Insn k_ipc_program[] = {
     {0x094, 0xB9000260u}, /* str w0, [x19, #0] */
     {0x098, 0x2A0103F5u}, /* mov w21, w1 */
     {0x09C, 0xAA1703E0u}, /* mov x0, x23 */
-    {0x0A0, 0x9400001Bu}, /* bl copy */
+    {0x0A0, 0x94000053u}, /* bl copy */
     {0x0A4, 0x2A1503E0u}, /* mov w0, w21 */
     {0x0A8, 0xD4000421u}, /* svc #0x21 */
     {0x0AC, 0xB9000660u}, /* str w0, [x19, #4] */
     {0x0B0, 0x910102E0u}, /* add x0, x23, #0x40 */
-    {0x0B4, 0x94000016u}, /* bl copy */
+    {0x0B4, 0x9400004Eu}, /* bl copy */
     {0x0B8, 0x2A1503E0u}, /* mov w0, w21 */
     {0x0BC, 0xD4000421u}, /* svc #0x21 */
     {0x0C0, 0xB9000A60u}, /* str w0, [x19, #8] */
     {0x0C4, 0xB9400E96u}, /* ldr w22, [x20, #0xc] */
     {0x0C8, 0x910202E0u}, /* add x0, x23, #0x80 */
-    {0x0CC, 0x94000010u}, /* bl copy */
+    {0x0CC, 0x94000048u}, /* bl copy */
     {0x0D0, 0x2A1603E0u}, /* mov w0, w22 */
     {0x0D4, 0xD4000421u}, /* svc #0x21 */
     {0x0D8, 0xB9000E60u}, /* str w0, [x19, #0xc] */
@@ -820,19 +853,75 @@ static const NRO_Insn k_ipc_program[] = {
     {0x0E0, 0xB9001260u}, /* str w0, [x19, #0x10] */
     {0x0E4, 0xB9402280u}, /* ldr w0, [x20, #0x20] */
     {0x0E8, 0xB9001660u}, /* str w0, [x19, #0x14] */
-    {0x0EC, 0x2A1603E0u}, /* mov w0, w22 */
-    {0x0F0, 0xD40002C1u}, /* svc #0x16 */
-    {0x0F4, 0xB9001A60u}, /* str w0, [x19, #0x18] */
-    {0x0F8, 0x2A1503E0u}, /* mov w0, w21 */
-    {0x0FC, 0xD40002C1u}, /* svc #0x16 */
-    {0x100, 0xB9001E60u}, /* str w0, [x19, #0x1c] */
-    {0x104, 0xD4000141u}, /* svc #0xa */
-    {0x108, 0x14000000u}, /* b . */
-    {0x10C, 0xAD400400u}, /* copy: ldp q0, q1, [x0] */
-    {0x110, 0xAD000680u}, /* stp q0, q1, [x20] */
-    {0x114, 0xAD410400u}, /* ldp q0, q1, [x0, #32] */
-    {0x118, 0xAD010680u}, /* stp q0, q1, [x20, #32] */
-    {0x11C, 0xD65F03C0u}, /* ret */
+    {0x0EC, 0x910502E0u}, /* add x0, x23, #0x140 */
+    {0x0F0, 0x9400003Fu}, /* bl copy */
+    {0x0F4, 0x2A1603E0u}, /* mov w0, w22 */
+    {0x0F8, 0xD4000421u}, /* svc #0x21 */
+    {0x0FC, 0xB9002260u}, /* str w0, [x19, #0x20] */
+    {0x100, 0xB9401A80u}, /* ldr w0, [x20, #0x18] */
+    {0x104, 0xB9002660u}, /* str w0, [x19, #0x24] */
+    {0x108, 0xB9402280u}, /* ldr w0, [x20, #0x20] */
+    {0x10C, 0xB9002A60u}, /* str w0, [x19, #0x28] */
+    {0x110, 0x910602E0u}, /* add x0, x23, #0x180 */
+    {0x114, 0x94000036u}, /* bl copy */
+    {0x118, 0x2A1603E0u}, /* mov w0, w22 */
+    {0x11C, 0xD4000421u}, /* svc #0x21 */
+    {0x120, 0xB9002E60u}, /* str w0, [x19, #0x2c] */
+    {0x124, 0xB9402A80u}, /* ldr w0, [x20, #0x28] */
+    {0x128, 0xB9003260u}, /* str w0, [x19, #0x30] */
+    {0x12C, 0xB9403280u}, /* ldr w0, [x20, #0x30] */
+    {0x130, 0xB9003660u}, /* str w0, [x19, #0x34] */
+    {0x134, 0x910702E0u}, /* add x0, x23, #0x1c0 */
+    {0x138, 0x9400002Du}, /* bl copy */
+    {0x13C, 0x2A1603E0u}, /* mov w0, w22 */
+    {0x140, 0xD4000421u}, /* svc #0x21 */
+    {0x144, 0xB9003A60u}, /* str w0, [x19, #0x38] */
+    {0x148, 0xB9402A80u}, /* ldr w0, [x20, #0x28] */
+    {0x14C, 0xB9003E60u}, /* str w0, [x19, #0x3c] */
+    {0x150, 0xB9401280u}, /* ldr w0, [x20, #0x10] */
+    {0x154, 0xB9004260u}, /* str w0, [x19, #0x40] */
+    {0x158, 0xB9403298u}, /* ldr w24, [x20, #0x30] */
+    {0x15C, 0xB9004678u}, /* str w24, [x19, #0x44] */
+    {0x160, 0x910802E0u}, /* add x0, x23, #0x200 */
+    {0x164, 0x94000022u}, /* bl copy */
+    {0x168, 0xB9001698u}, /* str w24, [x20, #0x14] */
+    {0x16C, 0x2A1603E0u}, /* mov w0, w22 */
+    {0x170, 0xD4000421u}, /* svc #0x21 */
+    {0x174, 0xB9004A60u}, /* str w0, [x19, #0x48] */
+    {0x178, 0xB9402A80u}, /* ldr w0, [x20, #0x28] */
+    {0x17C, 0xB9004E60u}, /* str w0, [x19, #0x4c] */
+    {0x180, 0xB9403280u}, /* ldr w0, [x20, #0x30] */
+    {0x184, 0xB9005260u}, /* str w0, [x19, #0x50] */
+    {0x188, 0x910902E0u}, /* add x0, x23, #0x240 */
+    {0x18C, 0x94000018u}, /* bl copy */
+    {0x190, 0xB9001698u}, /* str w24, [x20, #0x14] */
+    {0x194, 0x2A1603E0u}, /* mov w0, w22 */
+    {0x198, 0xD4000421u}, /* svc #0x21 */
+    {0x19C, 0xB9005660u}, /* str w0, [x19, #0x54] */
+    {0x1A0, 0xB9402A80u}, /* ldr w0, [x20, #0x28] */
+    {0x1A4, 0xB9005A60u}, /* str w0, [x19, #0x58] */
+    {0x1A8, 0x910A02E0u}, /* add x0, x23, #0x280 */
+    {0x1AC, 0x94000010u}, /* bl copy */
+    {0x1B0, 0x2A1603E0u}, /* mov w0, w22 */
+    {0x1B4, 0xD4000421u}, /* svc #0x21 */
+    {0x1B8, 0xB9005E60u}, /* str w0, [x19, #0x5c] */
+    {0x1BC, 0xB9401A80u}, /* ldr w0, [x20, #0x18] */
+    {0x1C0, 0xB9006260u}, /* str w0, [x19, #0x60] */
+    {0x1C4, 0x79404280u}, /* ldrh w0, [x20, #0x20] */
+    {0x1C8, 0xB9006660u}, /* str w0, [x19, #0x64] */
+    {0x1CC, 0x2A1603E0u}, /* mov w0, w22 */
+    {0x1D0, 0xD40002C1u}, /* svc #0x16 */
+    {0x1D4, 0xB9001A60u}, /* str w0, [x19, #0x18] */
+    {0x1D8, 0x2A1503E0u}, /* mov w0, w21 */
+    {0x1DC, 0xD40002C1u}, /* svc #0x16 */
+    {0x1E0, 0xB9001E60u}, /* str w0, [x19, #0x1c] */
+    {0x1E4, 0xD4000141u}, /* svc #0xa */
+    {0x1E8, 0x14000000u}, /* b . */
+    {0x1EC, 0xAD400400u}, /* copy: ldp q0, q1, [x0] */
+    {0x1F0, 0xAD000680u}, /* stp q0, q1, [x20] */
+    {0x1F4, 0xAD410400u}, /* ldp q0, q1, [x0, #32] */
+    {0x1F8, 0xAD010680u}, /* stp q0, q1, [x20, #32] */
+    {0x1FC, 0xD65F03C0u}, /* ret */
 };
 
 static HLE_Service_Result ipc_echo(Service_Object *self, const IPC_Request *req,
@@ -851,9 +940,55 @@ static HLE_Service_Result ipc_echo(Service_Object *self, const IPC_Request *req,
   if (r == HLE_RESULT_SUCCESS) CHECK(ipc_response_add_data(res, &copied, sizeof(copied)));
   return r;
 }
-static const Service_Command k_ipc_echo_commands[] = {{0, ipc_echo, "Echo"}};
+static HLE_Service_Result ipc_sub_who(Service_Object *self, const IPC_Request *req,
+                                      IPC_Response *res) {
+  (void)self;
+  (void)req;
+  const uint32_t marker = IPC_SUB_MARKER;
+  CHECK(ipc_response_add_data(res, &marker, sizeof(marker)));
+  return HLE_RESULT_SUCCESS;
+}
+static const Service_Command k_ipc_sub_commands[] = {{0, ipc_sub_who, "WhoAmI"}};
+static const Service_Interface k_ipc_sub_interface = {
+    .name = "test-sub", .commands = k_ipc_sub_commands, .command_count = 1};
+
+static HLE_Service_Result ipc_open_sub(Service_Object *self, const IPC_Request *req,
+                                       IPC_Response *res) {
+  (void)self;
+  (void)req;
+  CHECK(ipc_response_add_move_object(res, (Service_Object){&k_ipc_sub_interface, NULL}));
+  return HLE_RESULT_SUCCESS;
+}
+static const Service_Command k_ipc_echo_commands[] = {{0, ipc_echo, "Echo"},
+                                                      {1, ipc_open_sub, "OpenSub"}};
 static const Service_Interface k_ipc_echo_interface = {
-    .name = "test-ipc", .commands = k_ipc_echo_commands, .command_count = 1};
+    .name = "test-ipc", .commands = k_ipc_echo_commands, .command_count = 2,
+    .pointer_buffer_size = IPC_POINTER_BUFFER_SIZE};
+
+/* The requests libnx's cmif.h builds, without handles or buffers unless
+ * given: a Control request (cmifMakeControlRequest), a domain request to
+ * `object` (cmifMakeRequest with object_id) or a domain Close
+ * (cmifMakeCloseRequest). The data starts at 0x08, aligned to 0x10. */
+static void put_control(uint8_t *at, uint32_t request_id) {
+  put_word(at + 0x00, 5u);                    /* type Control */
+  put_word(at + 0x04, (16u + 16u) / 4u);       /* padding + CmifInHeader */
+  put_word(at + 0x10, 0x49434653u);           /* "SFCI" */
+  put_word(at + 0x18, request_id);
+}
+static void put_domain_request(uint8_t *at, uint32_t object, uint32_t command) {
+  put_word(at + 0x00, 4u);                    /* type Request */
+  put_word(at + 0x04, (16u + 16u + 16u) / 4u); /* padding + domain header + CmifInHeader */
+  put_word(at + 0x10, 1u | (16u << 16));      /* SendMessage, data_size = CmifInHeader */
+  put_word(at + 0x14, object);
+  put_word(at + 0x20, 0x49434653u);
+  put_word(at + 0x28, command);
+}
+static void put_domain_close(uint8_t *at, uint32_t object) {
+  put_word(at + 0x00, 4u);
+  put_word(at + 0x04, (16u + 16u) / 4u);
+  put_word(at + 0x10, 2u); /* Close */
+  put_word(at + 0x14, object);
+}
 
 static void put_template(uint8_t *at, const Fixture_IPC_Message *message) {
   uint8_t buf[FIXTURE_IPC_BUFFER_BYTES];
@@ -871,7 +1006,7 @@ static void test_ipc_end_to_end(void) {
    * echo's buffer addresses are known here. */
   const uint64_t rodata_gva = ADDRESS_SPACE_39_START + NRO_RODATA_OFFSET;
   const uint64_t log_gva = ADDRESS_SPACE_39_START + THREADS_DATA_OFFSET;
-  static uint8_t rodata[0x200];
+  static uint8_t rodata[IPC_RODATA_BYTES];
   memset(rodata, 0, sizeof(rodata));
   put_template(rodata + IPC_REGISTER_AT, &k_fixture_register_client);
   put_template(rodata + IPC_GET_SERVICE_AT, &k_fixture_get_service_fsp);
@@ -890,6 +1025,25 @@ static void test_ipc_end_to_end(void) {
   put_word(echo + 0x20, 0x49434653u); /* "SFCI", version 0, command 0, token 0 */
   CHECK((rodata_gva + IPC_SOURCE_AT) >> 36 == 0 && (log_gva + IPC_DEST_AT) >> 36 == 0);
   memcpy(rodata + IPC_PORT_NAME_AT, "sm:", 4);
+  /* v3.53. The domain echo: A and B at 0x08 and 0x14, so the data words
+   * start at 0x20, already aligned: domain header, then SFCI. */
+  put_control(rodata + IPC_CONVERT_AT, 0);
+  uint8_t *decho = rodata + IPC_DOMAIN_ECHO_AT;
+  put_word(decho + 0x00, 0x01100004u);
+  put_word(decho + 0x04, (16u + 16u + 16u) / 4u);
+  put_word(decho + 0x08, IPC_SOURCE_BYTES);
+  put_word(decho + 0x0C, (uint32_t)(rodata_gva + IPC_SOURCE_AT));
+  put_word(decho + 0x10, (uint32_t)((rodata_gva + IPC_SOURCE_AT) >> 32) << 28);
+  put_word(decho + 0x14, 0x40u);
+  put_word(decho + 0x18, (uint32_t)(log_gva + IPC_DOMAIN_DEST_AT));
+  put_word(decho + 0x1C, (uint32_t)((log_gva + IPC_DOMAIN_DEST_AT) >> 32) << 28);
+  put_word(decho + 0x20, 1u | (16u << 16));
+  put_word(decho + 0x24, 1u); /* object 1: the converted session's own */
+  put_word(decho + 0x30, 0x49434653u);
+  put_domain_request(rodata + IPC_OPEN_SUB_AT, 1u, 1u);
+  put_domain_request(rodata + IPC_SUB_CALL_AT, 0u, 0u); /* object id patched in */
+  put_domain_close(rodata + IPC_SUB_CLOSE_AT, 0u);       /* object id patched in */
+  put_control(rodata + IPC_QUERY_AT, 3);
   for (uint32_t i = 0; i < IPC_SOURCE_BYTES; i++) rodata[IPC_SOURCE_AT + i] = (uint8_t)(0xA0u + i);
   uint8_t data[IPC_LOG_BYTES];
   memset(data, 0xFF, sizeof(data));
@@ -930,6 +1084,25 @@ static void test_ipc_end_to_end(void) {
     CHECK_OK(vmm_read_block(emu.vmm, log_gva + IPC_DEST_AT, got, sizeof(got)));
     CHECK(memcmp(got, rodata + IPC_SOURCE_AT, IPC_SOURCE_BYTES) == 0);
     CHECK(got[IPC_SOURCE_BYTES] == 0); /* .bss past the copy untouched */
+    /* v3.53: the domain part. */
+    const uint32_t ok_words[] = {IPC_LOG_CONVERT,         IPC_LOG_CONVERT_RESULT,
+                                 IPC_LOG_DOMAIN_ECHO,     IPC_LOG_DOMAIN_ECHO_RESULT,
+                                 IPC_LOG_OPEN_SUB,        IPC_LOG_OPEN_SUB_RESULT,
+                                 IPC_LOG_SUB_CALL,        IPC_LOG_SUB_CALL_RESULT,
+                                 IPC_LOG_SUB_CLOSE,       IPC_LOG_SUB_CLOSE_RESULT,
+                                 IPC_LOG_QUERY,           IPC_LOG_QUERY_RESULT};
+    for (size_t i = 0; i < sizeof(ok_words) / sizeof(ok_words[0]); i++) {
+      CHECK(read_u32(&emu, log_gva + 4u * ok_words[i]) == HLE_RESULT_SUCCESS);
+    }
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_CONVERT_ID) == 1);
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_DOMAIN_ECHO_WORD) == IPC_SOURCE_BYTES);
+    CHECK_OK(vmm_read_block(emu.vmm, log_gva + IPC_DOMAIN_DEST_AT, got, IPC_SOURCE_BYTES));
+    CHECK(memcmp(got, rodata + IPC_SOURCE_AT, IPC_SOURCE_BYTES) == 0);
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_OPEN_SUB_COUNT) == 1);
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_SUB_ID) == 2);
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_SUB_CALL_WORD) == IPC_SUB_MARKER);
+    CHECK(read_u32(&emu, log_gva + 4u * IPC_LOG_QUERY_SIZE) == IPC_POINTER_BUFFER_SIZE);
+    for (uint32_t i = 0; i < IPC_MAX_DOMAINS; i++) CHECK(!emu.hle.domains.in_use[i]);
     for (uint32_t i = 0; i < IPC_MAX_SESSIONS; i++) CHECK(!emu.hle.sessions.in_use[i]);
   }
   emulator_unload_program(&emu);
