@@ -739,6 +739,8 @@ If the GPU falls behind, the newest-slot rule means it presents the latest frame
 
 This blit-style handoff is the Phase 3 rendering path. From Phase 4 the GPU command ring (§13) carries real rendering; the framebuffer slots remain for the final present of software-composited surfaces.
 
+*As landed (v3.54, P3-1).* The CPU side of the handoff is `core/gpu/framebuffer.{h,c}`, with the JS mirror in `platform/web/bindings/framebuffer.ts`. The header follows the layout above: the publish counter at +0, the consume counter at +4, and 16 bytes of metadata per slot from +8 (width, height, stride in bytes, format), with slot 0 at +128 and slot 1 one slot further. Rows are stored packed, so a slot's stride is always width × 4, whatever the source's was. `framebuffer_publish_from_guest` checks the whole source surface is mapped readable before it writes anything, copies it row by row through vmm into slot `publish % 2`, writes the metadata, and only then release-stores `publish + 1` and wakes waiters on the publish word (`memory.atomic.notify` on web). With two frames outstanding it returns the new `RESULT_WOULD_BLOCK` and changes nothing; every other failure also leaves the region as it was. `layout_create` zeroes the header. Only pitch-linear RGBA8888 surfaces are accepted. Deviations: block-linear surfaces and the other formats wait for vi: and the buffer queue (Phase 4, §13); and until vi: exists, frames come from a host-side hook, `emulator_present_guest_surface` (exported as `_emulator_present_guest_surface_ffi`, §24), which names a surface by its offset from the main module's base. It is a harness and test hook, not a guest-visible service, and vi: replaces it. The GPU worker's consumer (texture upload, fullscreen quad, `Atomics.waitAsync`) is P3-2.
+
 ### CPU worker driver: slices, yields, idle (v3.29)
 
 The core never blocks and never calls into JS (§11), yet the CPU Worker has to hear the outside world: lifecycle messages, compiled batches from the Compiler Worker (§11), OPFS completions. A worker receives messages only when JS returns to its event loop, and a blocking `Atomics.wait` doesn't return there: its timeout ends the wait, not the task. So `cpu.worker.ts` drives the core in slices:
@@ -2556,7 +2558,8 @@ if(EMSCRIPTEN)
                             '_emulator_load_program_ffi','_emulator_last_error_ffi',
                             '_emulator_run_slice_ffi','_emulator_slice_timeout_ms_ffi',
                             '_emulator_slice_stop_reason_ffi','_emulator_slice_stop_pc_ffi',
-                            '_emulator_pause_ffi','_emulator_resume_ffi']"
+                            '_emulator_pause_ffi','_emulator_resume_ffi',
+                            '_emulator_present_guest_surface_ffi']"
     "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap']"
   )
 endif()
@@ -2636,7 +2639,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 
 - [ ] Minimal nvdrv stub (nvmap + channel submit) + **syncpoint skeleton over the GPU completion ring**
 - [ ] NVDEC/VIC **syncpoint-signalling stub** (black frames that complete — cutscene titles deadlock without it, §13)
-- [ ] Framebuffer-blit path: double-buffered slots + publish counters (§6)
+- [x] Framebuffer-blit path: double-buffered slots + publish counters (§6) *P3-1, the CPU side (`core/gpu/framebuffer.{h,c}`, the present hook, the TS mirror), landed in v3.54 (§6 "Frame handoff", as landed). The GPU worker's consumer is the WebGPU renderer box below.*
 - [ ] WebGPU renderer (texture upload + fullscreen quad), `Atomics.waitAsync` consumer
 - [ ] Renderer spike against §13's three gates (pointers above 2 GiB, per-call marshalling, two modules in one memory)
 - [ ] **voland-cli headless runner** (Dawn offscreen, golden-image hashing) — the native test harness (§17)
@@ -2773,9 +2776,20 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.53.0*
+*Document version: 3.54.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.53 → v3.54 (summary)
+
+- **Phase 3 opens.** CLAUDE.md's current phase is now Phase 3, First Pixels.
+- **§25 Phase 3: framebuffer-blit path (P3-1); the box is ticked.** The CPU side of the §6 frame handoff. Details in §6 "Frame handoff", as landed (v3.54).
+  - **Headers:** new `core/gpu/framebuffer.h` (header offsets, `Framebuffer_Format`, `framebuffer_publish_from_guest`, the counter and slot readers, `framebuffer_store_consume`, `framebuffer_reset`); `result.h` gains `RESULT_WOULD_BLOCK` (10); `emulator.h` gains `emulator_present_guest_surface`.
+  - **Web:** `bindings/framebuffer.ts` mirrors the header and the §6 newest-slot rule; `ResultCode.WouldBlock` joins `bindings/core.ts`.
+  - **§24:** `_emulator_present_guest_surface_ffi` joins `EXPORTED_FUNCTIONS`. No other flag changes.
+  - **Behavior changes:** `layout_create` zeroes the framebuffer header.
+  - **Deviations:** only pitch-linear RGBA8888; frames come from a host-side present hook until vi: lands (Phase 4).
+  - **Tests:** `framebuffer_test` (slot alternation, packed rows from a padded source, backpressure, the consume store after a skipped frame, counter wrap, each rejection leaving the region unchanged, a surface crossing into an unmapped or unreadable page); `loader_smoke` runs an A64 program that draws a gradient into its `.bss` and checks the published slot against a gradient computed in the test; `wasm_entry_test` covers the export; `framebuffer.test.ts` checks the TS constants against the C headers. Mutation-tested.
 
 ### Changelog v3.52 → v3.53 (summary)
 
