@@ -103,6 +103,17 @@ Scheduler_Slice emulator_run_slice(Emulator *emulator, uint32_t slice_ms, uint64
 void emulator_pause(Emulator *emulator);
 void emulator_resume(Emulator *emulator);
 
+/* Phase 3 present hook (§6, v3.54): publishes the loaded program's
+ * pitch-linear RGBA8888 surface at `program_offset` from the main
+ * module's base into the next framebuffer slot (gpu/framebuffer.h).
+ * A host and test hook, not a guest-visible service: vi: and the buffer
+ * queue replace it in Phase 4 (§13). RESULT_INVALID_ARGUMENT with no
+ * program loaded; otherwise framebuffer_publish_from_guest's results
+ * (RESULT_WOULD_BLOCK with two frames outstanding, RESULT_MEMORY_FAULT
+ * for an unreadable or out-of-range surface). */
+Error emulator_present_guest_surface(Emulator *emulator, uint64_t program_offset, uint32_t width,
+                                     uint32_t height, uint32_t stride_bytes);
+
 /* Unmaps the process and resets the page allocator. No-op if nothing is
  * loaded. */
 void emulator_unload_program(Emulator *emulator);

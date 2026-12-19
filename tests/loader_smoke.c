@@ -22,6 +22,7 @@
 #include "common/arena.h"
 #include "common/layout.h"
 #include "emulator.h"
+#include "gpu/framebuffer.h"
 #include "hle/kernel/ipc.h"
 #include "hle/kernel/svc_memory.h"
 #include "hle/loader/exefs.h"
@@ -1111,6 +1112,150 @@ static void test_ipc_end_to_end(void) {
   fixture_buffer_free(&image);
 }
 
+/* --- Phase 3 present hook (§6, v3.54): the guest draws a gradient into
+ * .bss, the host publishes it into a framebuffer slot. ------------------ */
+
+/* Placed at 0x80, after `b #0x80` over the NRO header (bytes 0x10..0x80).
+ * Assembled with llvm-mc and checked against Keystone; ADR also packed by
+ * hand:
+ *     adr    x0, #0x2f80          ; .bss at 0x3000: the surface
+ *     mov    w1, #0               ; y
+ *     mov    w4, #272             ; stride
+ *   yloop:
+ *     mov    w2, #0               ; x
+ *     umaddl x3, w1, w4, x0       ; row
+ *   xloop:
+ *     lsl    w5, w2, #2           ; R = 4x
+ *     lsl    w6, w1, #3           ; G = 8y
+ *     orr    w5, w5, w6, lsl #8
+ *     add    w6, w2, w1           ; B = (x + y) & 0xFF
+ *     and    w6, w6, #0xff
+ *     orr    w5, w5, w6, lsl #16
+ *     orr    w5, w5, #0xff000000  ; A = 0xFF
+ *     str    w5, [x3, x2, lsl #2]
+ *     add    w2, w2, #1
+ *     cmp    w2, #64
+ *     b.ne   xloop
+ *     add    w1, w1, #1
+ *     cmp    w1, #32
+ *     b.ne   yloop
+ *     movz   x7, #0x600d          ; done
+ *     b      .                                                          */
+static const uint32_t k_present_program[] = {
+    0x10017c00,
+    0x52800001,
+    0x52802204,
+    0x52800002,
+    0x9ba40023,
+    0x531e7445,
+    0x531d7026,
+    0x2a0620a5,
+    0x0b010046,
+    0x12001cc6,
+    0x2a0640a5,
+    0x32081ca5,
+    0xb8227865,
+    0x11000442,
+    0x7101005f,
+    0x54fffec1,
+    0x11000421,
+    0x7100803f,
+    0x54fffe21,
+    0xd28c01a7,
+    0x14000000,
+};
+#define PRESENT_BRANCH_OVER_HEADER 0x14000020u /* b #0x80 */
+#define PRESENT_CODE_OFFSET 0x80u
+#define PRESENT_DATA_OFFSET 0x2000u
+#define PRESENT_BSS_OFFSET 0x3000u
+#define PRESENT_BSS_BYTES 0x3000u
+#define PRESENT_WIDTH 64u
+#define PRESENT_HEIGHT 32u
+#define PRESENT_STRIDE 272u
+#define PRESENT_DONE 0x600Du
+
+/* The gradient's pixel, worked out here rather than read back. */
+static void present_expected(uint32_t x, uint32_t y, uint8_t out[4]) {
+  out[0] = (uint8_t)(x * 4u);
+  out[1] = (uint8_t)(y * 8u);
+  out[2] = (uint8_t)((x + y) & 0xFFu);
+  out[3] = 0xFF;
+}
+
+static void test_present_end_to_end(void) {
+  static uint8_t text[0x100];
+  static uint8_t data[0x1000];
+  memset(text, 0, sizeof(text));
+  memset(data, 0, sizeof(data));
+  put_word(text, PRESENT_BRANCH_OVER_HEADER);
+  for (size_t i = 0; i < sizeof(k_present_program) / sizeof(k_present_program[0]); i++) {
+    put_word(text + PRESENT_CODE_OFFSET + i * 4, k_present_program[i]);
+  }
+  Fixture_NRO_Params p;
+  memset(&p, 0, sizeof(p));
+  p.text = (Fixture_NRO_Segment){text, sizeof(text), 0};
+  p.rodata = (Fixture_NRO_Segment){data, 8, 0x1000};
+  p.data = (Fixture_NRO_Segment){data, sizeof(data), PRESENT_DATA_OFFSET};
+  p.bss_size = PRESENT_BSS_BYTES;
+  Fixture_Buffer image;
+  fixture_build_nro(&p, &image);
+  const Byte_Source source = byte_source_from_memory(image.bytes, image.size);
+
+  Emulator emu;
+  CHECK_OK(emulator_create(&emu));
+  emu.deterministic_time = true;
+  CHECK_CODE(emulator_present_guest_surface(&emu, PRESENT_BSS_OFFSET, PRESENT_WIDTH,
+                                            PRESENT_HEIGHT, PRESENT_STRIDE),
+             RESULT_INVALID_ARGUMENT); /* nothing loaded */
+  CHECK_OK(emulator_load_program(&emu, &source, 0));
+  CHECK(framebuffer_publish_count() == 0);
+
+  const CPU_Backend *cpu = emu.cpu_backend;
+  const bool runs = strcmp(cpu->name, "interpreter") == 0;
+  if (runs) {
+    CHECK(emulator_run_slice(&emu, 4, 0).kind == SCHEDULER_SLICE_RUNNING);
+    CHECK(cpu->get_register_file(emu.cpu_state)->x[7] == PRESENT_DONE);
+  }
+  CHECK_OK(emulator_present_guest_surface(&emu, PRESENT_BSS_OFFSET, PRESENT_WIDTH, PRESENT_HEIGHT,
+                                          PRESENT_STRIDE));
+  CHECK(framebuffer_publish_count() == 1);
+  const Framebuffer_Slot_Info info = framebuffer_slot_info(0);
+  CHECK(info.width == PRESENT_WIDTH && info.height == PRESENT_HEIGHT);
+  CHECK(info.stride_bytes == PRESENT_WIDTH * 4 && info.format == FRAMEBUFFER_FORMAT_RGBA8888);
+  const uint8_t *px = framebuffer_slot_pixels(0);
+  for (uint32_t y = 0; y < PRESENT_HEIGHT; y++) {
+    for (uint32_t x = 0; x < PRESENT_WIDTH; x++) {
+      uint8_t want[4] = {0, 0, 0, 0}; /* without a CPU, .bss stays zero */
+      if (runs) present_expected(x, y, want);
+      CHECK(memcmp(px + (y * PRESENT_WIDTH + x) * 4, want, 4) == 0);
+    }
+  }
+
+  /* The second frame fills slot 1; the third waits for the consumer. */
+  CHECK_OK(emulator_present_guest_surface(&emu, PRESENT_BSS_OFFSET, PRESENT_WIDTH, PRESENT_HEIGHT,
+                                          PRESENT_STRIDE));
+  CHECK_CODE(emulator_present_guest_surface(&emu, PRESENT_BSS_OFFSET, PRESENT_WIDTH,
+                                            PRESENT_HEIGHT, PRESENT_STRIDE),
+             RESULT_WOULD_BLOCK);
+  framebuffer_store_consume(2);
+  /* A surface running past the image faults; one far past wraps safely. */
+  CHECK_CODE(emulator_present_guest_surface(&emu, PRESENT_BSS_OFFSET + PRESENT_BSS_BYTES - 16,
+                                            PRESENT_WIDTH, 1, PRESENT_STRIDE),
+             RESULT_MEMORY_FAULT);
+  CHECK_CODE(emulator_present_guest_surface(&emu, UINT64_MAX - 8, PRESENT_WIDTH, 1,
+                                            PRESENT_STRIDE),
+             RESULT_MEMORY_FAULT);
+
+  CHECK(framebuffer_publish_count() == 2);
+
+  emulator_unload_program(&emu);
+  CHECK_CODE(emulator_present_guest_surface(&emu, PRESENT_BSS_OFFSET, PRESENT_WIDTH,
+                                            PRESENT_HEIGHT, PRESENT_STRIDE),
+             RESULT_INVALID_ARGUMENT);
+  emulator_destroy(&emu);
+  fixture_buffer_free(&image);
+}
+
 int main(void) {
   /* Build main.npdm, wrap it and two NSO stand-ins in a PFS0, put a RomFS
    * beside it, and wrap both sections in an NCA. */
@@ -1252,6 +1397,16 @@ int main(void) {
   uint8_t rtld_probe[sizeof(k_rtld_text)];
   CHECK_OK(vmm_read_block(emu.vmm, emu.process.entry_point, rtld_probe, sizeof(rtld_probe)));
   CHECK(memcmp(rtld_probe, k_rtld_text, sizeof(k_rtld_text)) == 0);
+  /* The present hook names surfaces from main's base, never below it: an
+   * offset that wraps onto rtld (mapped, readable) is out of range. */
+  {
+    const uint64_t below = emu.process.modules[1].base_gva - emu.process.modules[0].base_gva;
+    CHECK_CODE(emulator_present_guest_surface(&emu, UINT64_MAX - below + 1u, 4, 1, 16),
+               RESULT_MEMORY_FAULT);
+    CHECK(framebuffer_publish_count() == 0);
+    CHECK_OK(emulator_present_guest_surface(&emu, 0, 4, 1, 16)); /* main's own .text */
+    framebuffer_reset();
+  }
   VMM_Region_Info info;
   CHECK_OK(vmm_query(emu.vmm, emu.process.entry_point, &info));
   CHECK(info.is_mapped && info.perms == VMM_PERM_RX);
@@ -1321,6 +1476,7 @@ int main(void) {
   test_sync_end_to_end();
   test_get_info_end_to_end();
   test_ipc_end_to_end();
+  test_present_end_to_end();
   printf("[loader_smoke] passed\n");
   return 0;
 }

@@ -7,6 +7,7 @@
  * platform/web/bindings/core.ts mirrors (SliceKind, StopReason).
  */
 #define VOLAND_WASM_ENTRY_TEST 1
+#include "gpu/framebuffer.h"
 #include "stubs/wasm_entry.c"
 
 #include "hle/kernel/scheduler.h"
@@ -175,11 +176,34 @@ static void test_fault_reports_pc(void) {
   CHECK(emulator_run_slice_ffi(SLICE_MS, 0) == SCHEDULER_SLICE_STOPPED);
 }
 
+/* The present hook (§6, v3.54): a 2x2 surface from .data, 8 bytes a row. */
+static void test_present(void) {
+  CHECK(emulator_present_guest_surface_ffi(0, 2, 2, 8) == RESULT_INVALID_ARGUMENT); /* none */
+  for (uint32_t i = 0; i < sizeof(g_data); i++) g_data[i] = (uint8_t)(0xA0 + i);
+  build_nro(A64_B_SELF, NULL, 0);
+  CHECK(emulator_create_ffi() == 1);
+  load_ok();
+  const double data_offset = 2.0 * NRO_PAGE;
+  CHECK(emulator_present_guest_surface_ffi(-1, 2, 2, 8) == RESULT_INVALID_ARGUMENT);
+  CHECK(emulator_present_guest_surface_ffi(0.5, 2, 2, 8) == RESULT_INVALID_ARGUMENT);
+  CHECK(emulator_present_guest_surface_ffi(data_offset, 0, 2, 8) == RESULT_INVALID_ARGUMENT);
+  CHECK(framebuffer_publish_count() == 0);
+  CHECK(emulator_present_guest_surface_ffi(data_offset, 1, 2, 4) == RESULT_OK);
+  CHECK(framebuffer_publish_count() == 1);
+  const uint8_t *px = framebuffer_slot_pixels(0);
+  CHECK(memcmp(px, g_data, sizeof(g_data)) == 0);
+  CHECK(emulator_present_guest_surface_ffi(data_offset, 1, 2, 4) == RESULT_OK);
+  CHECK(emulator_present_guest_surface_ffi(data_offset, 1, 2, 4) == RESULT_WOULD_BLOCK);
+  emulator_destroy_ffi();
+  CHECK(emulator_present_guest_surface_ffi(data_offset, 1, 2, 4) == RESULT_INVALID_ARGUMENT);
+}
+
 int main(void) {
   test_abi_values();
   test_without_emulator();
   test_running_pause_resume();
   test_fault_reports_pc();
+  test_present();
   fixture_buffer_free(&g_image);
   puts("[wasm_entry_test] passed");
   return 0;

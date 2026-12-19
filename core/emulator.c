@@ -3,6 +3,7 @@
 #include "common/arena.h"
 #include "common/assert.h"
 #include "common/log.h"
+#include "gpu/framebuffer.h"
 #include "hle/loader/exefs.h"
 #include "hle/loader/nca_parse.h"
 #include "hle/loader/npdm.h"
@@ -289,6 +290,27 @@ Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
   log_info("[emulator] program '%s' loaded; main thread armed at pc=0x%010llx",
            emulator->process.npdm.name, (unsigned long long)emulator->process.entry_point);
   return OK;
+}
+
+Error emulator_present_guest_surface(Emulator *emulator, uint64_t program_offset, uint32_t width,
+                                     uint32_t height, uint32_t stride_bytes) {
+  if (!emulator || !emulator->program_loaded) {
+    return ERR(RESULT_INVALID_ARGUMENT, "emulator_present_guest_surface: no program loaded");
+  }
+  const Process *process = &emulator->process;
+  const Process_Module *main_module = NULL;
+  for (uint32_t i = 0; i < process->module_count; i++) {
+    if (strcmp(process->modules[i].name, EXEFS_FILE_MAIN) == 0) main_module = &process->modules[i];
+  }
+  if (!main_module) {
+    return ERR(RESULT_INVALID_ARGUMENT, "emulator_present_guest_surface: no main module");
+  }
+  const uint64_t gva = main_module->base_gva + program_offset;
+  if (gva < main_module->base_gva) {
+    return ERR(RESULT_MEMORY_FAULT, "emulator_present_guest_surface: offset out of range");
+  }
+  return framebuffer_publish_from_guest(emulator->vmm, gva, width, height, stride_bytes,
+                                        FRAMEBUFFER_FORMAT_RGBA8888);
 }
 
 void emulator_unload_program(Emulator* emulator) {

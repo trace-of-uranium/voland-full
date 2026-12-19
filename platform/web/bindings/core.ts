@@ -43,6 +43,14 @@ export interface SwitchCoreExports {
   readonly _emulator_pause_ffi:  () => void;
   readonly _emulator_resume_ffi: () => void;
 
+  /* Phase 3 present hook (§6): publishes the program's RGBA8888 surface at
+   * `programOffset` from the main module's base into the next framebuffer
+   * slot (bindings/framebuffer.ts); returns a ResultCode (WouldBlock with
+   * two frames outstanding). A harness hook until vi: lands (Phase 4). */
+  readonly _emulator_present_guest_surface_ffi: (
+    programOffset: number, width: number, height: number, strideBytes: number,
+  ) => number;
+
   /* Read by the core's EM_JS voland_source_read (core/stubs/wasm_entry.c):
    * copy `size` bytes at `offset` of the selected file into linear memory
    * at `outPtr` synchronously; return 0 on success, non-zero on failure. */
@@ -61,6 +69,7 @@ export const enum ResultCode {
   NotContiguous    = 7,
   EncryptedInput   = 8,
   AlreadyExists    = 9,
+  WouldBlock       = 10,
 }
 
 /* Mirrors the #if ladder in core/stubs/wasm_entry.c's cpu_backend_id_ffi -

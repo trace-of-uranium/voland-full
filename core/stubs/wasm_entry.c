@@ -48,6 +48,8 @@ EXPORT void emulator_resume_ffi(void);
 EXPORT uintptr_t layout_get_ffi(void);
 EXPORT int emulator_load_program_ffi(double size, uint32_t aslr_seed);
 EXPORT const char *emulator_last_error_ffi(void);
+EXPORT int emulator_present_guest_surface_ffi(double program_offset, uint32_t width,
+                                              uint32_t height, uint32_t stride_bytes);
 
 static Emulator g_emulator;
 static int g_initialised = 0;
@@ -308,3 +310,17 @@ int main(void)
   return 0;
 }
 #endif
+
+/* Phase 3 present hook (§6, v3.54; emulator_present_guest_surface).
+ * Returns a Result code: 0 when the surface was published. The offset is
+ * a double, exact below 2^53; negative, fractional or NaN is
+ * RESULT_INVALID_ARGUMENT, and so is a call with no emulator. */
+EXPORT int emulator_present_guest_surface_ffi(double program_offset, uint32_t width,
+                                              uint32_t height, uint32_t stride_bytes)
+{
+  if (!g_initialised || !(program_offset >= 0) || program_offset != (double)(uint64_t)program_offset)
+    return RESULT_INVALID_ARGUMENT;
+  return (int)emulator_present_guest_surface(&g_emulator, (uint64_t)program_offset, width, height,
+                                              stride_bytes)
+      .code;
+}
