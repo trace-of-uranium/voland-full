@@ -29,6 +29,7 @@ set(SWITCH_CORE_SOURCES
   hle/kernel/scheduler.c
   hle/services/sm/sm.c
   hle/services/hid/input_region.c
+  gpu/framebuffer.c
   hle/loader/byte_source.c
   hle/loader/nca_parse.c
   hle/loader/exefs.c

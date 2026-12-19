@@ -21,6 +21,8 @@ typedef enum Result
   RESULT_ENCRYPTED_INPUT = 8, /* loader: input is not pre-decrypted (§1.6); message names docs/DUMP.md */
   RESULT_ALREADY_EXISTS = 9,  /* a registration/entry under that key already exists (host-side
                                * counterpart to hle.h's guest-facing HLE_RESULT_ALREADY_EXISTS) */
+  RESULT_WOULD_BLOCK = 10,   /* a non-blocking hand-off has no room now; retry later
+                               * (gpu/framebuffer.h, v3.54) */
 } Result;
 
 typedef struct Error

@@ -148,6 +148,9 @@ Error layout_create(void) {
   /* The driver's first wait compares against the wake word it read; zero
    * keeps that read meaningful across a destroy/recreate. */
   memset(control_region, 0, LAYOUT_CONTROL_REGION_SIZE);
+  /* The framebuffer counters start at zero for every boot (§6); only the
+   * header, the pixel slots are written before they are published. */
+  memset(framebuffer, 0, LAYOUT_FRAMEBUFFER_HEADER_BYTES);
 
   g_storage = storage;
 
